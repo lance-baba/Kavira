@@ -202,6 +202,31 @@ def main(argv: list[str] | None = None) -> int:
     setup(config.get_str("SYSTEM", "log_level", "INFO"))
     paths.ensure_dirs()
 
+    # 1.5) 资料库可写性守卫 —— **必须早于任何 SQLite 连接**。
+    #      实机故障（2026-11-04）：装到另一台电脑后，cache.db 的属主/只读属性不对，
+    #      启动即抛 "attempt to write a readonly database"（用户只看到一句英文），
+    #      而笔记正文仍能落盘 → 剪藏「像是成功了」却永远卡在「导入中」。
+    #      这里先做一次**真写探针**；索引库不可写就降级到本机缓存
+    #      （索引是可重建的派生物，Markdown 才是真相源 —— 降级不丢笔记、也不改动资料库）。
+    _idx = db_mod.resolve_index_db()
+    if not _idx.get("ok"):
+        sys.exit(_fatal(
+            "[资料库不可写] " + str(_idx.get("reason") or "") + "\n\n"
+            "你的笔记没有丢失，问题出在资料库目录的写入权限。可以依次尝试：\n"
+            "  1) 关闭其它 Kavira 窗口后重新启动（文件可能被上一次的进程占用）；\n"
+            "  2) 把资料库换到有写权限的位置（设置 → 资料目录），例如自己用户目录下\n"
+            "     新建的一个文件夹（不要放在 Program Files 或系统盘根目录）；\n"
+            "  3) 检查 Windows 安全中心 →「病毒和威胁防护」→「受控文件夹访问」\n"
+            "     是否拦住了 Kavira，并把安装目录加入排除项；\n"
+            "  4) 若资料库位于 OneDrive 且为「仅在线」，请改为「始终保留在此设备上」。"
+        ))
+    if _idx.get("relocated"):
+        # 笔记仍写资料库，只有索引改落本机 —— 功能完整，不需要用户做任何事。
+        paths.bind_index_db(_idx["db_path"])
+        log.warning("索引已降级到本机缓存（资料库与笔记不受影响）: %s", _idx["db_path"])
+    if _idx.get("moved"):
+        log.warning("不可写的索引文件已隔离，本次启动将重建（笔记不受影响）: %s", _idx["moved"])
+
     host = args.host or config.get_str("SYSTEM", "host", "127.0.0.1")
 
     # 非回环地址必须**显式**开启 —— 否则用户可能因为改了 config.ini 里的 host，
@@ -309,6 +334,9 @@ def main(argv: list[str] | None = None) -> int:
             log.info("初始化完成: %s", report)
         except Exception as exc:  # noqa: BLE001
             boot_error.append(str(exc))
+            # 写回 ctx：/api/status 依赖它把「为什么没就绪」告诉前端。
+            # 不写回的话，界面只会永远停在「初始化中…」（2026-11-04 实机故障）。
+            ctx.boot_error = str(exc)
             log.error("初始化失败: %s", exc)
 
     boot_thread = threading.Thread(target=_boot, name="boot", daemon=True)

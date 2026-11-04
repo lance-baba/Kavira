@@ -208,6 +208,9 @@ EN: dict[str, str] = {
         "Index rebuilt for the new structure: {indexed} documents / {chunks} chunks",
     "索引已自动重建：{indexed} 篇 / {chunks} 切片":
         "Index rebuilt automatically: {indexed} documents / {chunks} chunks",
+    "索引暂存到本机：{path}（资料库里的索引文件不可写，笔记与全文检索不受影响）":
+        "Index cache stored on this PC: {path} (the index file in your library is not "
+        "writable; your notes and full-text search are unaffected)",
     "已自动启动本地 Ollama（等待 {s}s 后就绪）":
         "Started local Ollama automatically (ready after {s}s)",
     "未能自动启动本地 Ollama：{reason}":

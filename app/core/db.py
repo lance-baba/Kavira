@@ -9,8 +9,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import threading
+import time
 from pathlib import Path
 
 from . import paths
@@ -151,6 +154,129 @@ def wal_self_heal(db_path: Path | None = None) -> bool:
     except sqlite3.Error as exc:
         log.error("WAL 自愈失败（将交由 SQLite 自动恢复）: %s", exc)
         return False
+
+
+# --------------------------------------------------------------------------
+# 可写性守卫（2026-11-04：客户机首装即炸的真实故障）
+# --------------------------------------------------------------------------
+#: 不可写的 cache.db 被挪走时加的后缀 —— 保留原文供事后取证；它不是笔记数据
+QUARANTINE_SUFFIX = ".unwritable"
+
+#: 与 cache.db 同生共死的侧车文件。**必须一起处理**：只修主库不修 -wal，
+#: 仍然会在 ``PRAGMA journal_mode=WAL`` 处炸（SQLite 需要用 -wal/-shm 承载写入）。
+_DB_SIDECARS = ("", "-wal", "-shm")
+
+
+def _clear_readonly_and_retry(p: Path) -> bool:
+    """先清 Windows 只读属性，再真开一次 ``r+b`` 复测。"""
+    try:
+        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    try:
+        with open(p, "r+b"):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_db_writable(db_path: Path | None = None) -> dict:
+    """确保 ``cache.db`` 及其 ``-wal``/``-shm`` 可写；不可写就**挪走**让上层重建。
+
+    为什么可以挪：``cache.db`` 是**纯派生索引**（``data/notes/*.md`` 才是真相源），
+    挪走只意味着重建一次，**绝不丢笔记**。这比让用户面对
+    ``attempt to write a readonly database`` 好得多。
+
+    为什么必须做（2026-11-04 实测）：装到另一台电脑上时，cache.db 的属主或只读属性
+    可能不对（安装时提权创建 / 从只读介质拷贝 / OneDrive 或杀软持锁），启动即报只读；
+    而笔记正文仍能落盘，于是剪藏「看起来成功了、却永远卡在导入中」。
+
+    返回::
+
+        {"ok": bool, "action": "ok"|"repaired"|"quarantined"|"unwritable",
+         "moved": [被挪走的路径...], "reason": "不可写的人话原因"}
+
+    ``ok=False`` 表示**连目录都写不了**（Library 在只读盘 / Documents 被策略锁死）。
+    调用方必须把 ``reason`` 原样展示给用户，不能吞掉。
+    """
+    p = Path(db_path or paths.CACHE_DB)
+    ok, reason = paths.probe_writable(p.parent)
+    if not ok:
+        return {"ok": False, "action": "unwritable", "moved": [], "reason": reason}
+
+    moved: list[str] = []
+    repaired = False
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    for suffix in _DB_SIDECARS:
+        f = Path(str(p) + suffix)
+        if not f.exists():
+            continue
+        first_err = ""
+        try:
+            with open(f, "r+b"):
+                continue                        # 本来就可写，无需处理
+        except OSError as exc:
+            first_err = exc.strerror or str(exc)
+        if _clear_readonly_and_retry(f):
+            repaired = True
+            log.warning("索引文件原本不可写，已清除只读属性: %s", f)
+            continue
+        target = f.with_name(f.name + f"{QUARANTINE_SUFFIX}-{ts}")
+        try:
+            f.rename(target)
+            moved.append(str(target))
+            log.warning("索引文件不可写（%s），已挪走待重建: %s -> %s",
+                        first_err, f, target)
+        except OSError as exc:
+            return {
+                "ok": False, "action": "unwritable", "moved": moved,
+                "reason": (
+                    f"资料库索引文件被占用或拒绝访问，无法修复：{f}"
+                    f"（{exc.strerror or exc}）。请先关闭其它 Kavira 窗口再重启。"
+                ),
+            }
+    action = "quarantined" if moved else ("repaired" if repaired else "ok")
+    return {"ok": True, "action": action, "moved": moved, "reason": ""}
+
+
+def default_index_fallback() -> Path:
+    """Library 索引不可写时的降级位置 —— 本机用户目录，通常必定可写。"""
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "Kavira" / "cache"
+
+
+def resolve_index_db(db_path: Path | None = None) -> dict:
+    """决定本次运行使用哪个 ``cache.db``：Library 优先，不可写则降级到本机。
+
+    为什么允许降级：``cache.db`` 是**可全量重建的派生索引**，笔记正文在
+    ``data/notes/``。实机故障（2026-11-04）正是「笔记能写、索引文件不能写」：
+    剪藏在界面上看着成功，却永远停在「导入中」。降级后功能完整可用，
+    只是索引暂存在本机，资料库本身一个字节都不动。
+
+    ⚠ 显式传入 ``db_path``（测试 / 迁移）时**不降级** —— 调用方要的就是那个位置。
+
+    返回 ``{"ok", "db_path": Path, "relocated": bool, "action", "reason", "moved"}``
+    """
+    explicit = db_path is not None
+    p = Path(db_path or paths.CACHE_DB)
+    r = ensure_db_writable(p)
+    if r.get("ok"):
+        return {"db_path": p, "relocated": False, **r}
+    if explicit:
+        return {"db_path": p, "relocated": False, **r}
+
+    fb = default_index_fallback() / "cache.db"
+    r2 = ensure_db_writable(fb)
+    if r2.get("ok"):
+        log.warning(
+            "资料库索引不可写，已降级到本机索引缓存: %s（原因：%s）", fb, r.get("reason")
+        )
+        return {
+            "ok": True, "db_path": fb, "relocated": True,
+            "action": r2.get("action"), "reason": r.get("reason"),
+            "moved": r2.get("moved", []),
+        }
+    return {"db_path": p, "relocated": False, **r}
 
 
 # --------------------------------------------------------------------------

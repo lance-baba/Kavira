@@ -4131,6 +4131,11 @@ def test_portable_containment() -> None:
         # 激活凭据」，不是用户资料；用户资料仍只落 Library（由下面的动态写入探针把关）。
         # 这条豁免是对齐既定设计，不是为了让测试变绿而放宽 —— 见 license.py 模块注释。
         "license.py": "授权状态落 LOCALAPPDATA（既定设计，非用户资料）",
+        # 索引降级：资料库里的 cache.db 写不进去时（只在只读属性修不掉、ACL 拒绝时），
+        # 把**派生索引**落到 %LOCALAPPDATA%\Kavira\cache，让整机仍可正常使用。
+        # 这里落的是可全量重建的索引缓存，**不含任何用户资料**；笔记仍只写 Library
+        # （由下面的动态写入探针把关）。2026-11-04 客户机实机故障的修复。
+        "db.py": "索引缓存降级落 LOCALAPPDATA（派生数据，不是用户资料）",
     }
 
     # 必须「取完整调用参数」再判断：atomic_io.mkstemp(..., dir=target.parent)
@@ -4589,6 +4594,15 @@ def main() -> int:
         PASS.extend(_pool_p)
         FAIL.extend(_pool_f)
         SKIP.extend(_pool_s)
+        # 索引库可写性守卫（2026-11-04 客户机故障回归）—— 纯文件系统操作、很快，任何模式都跑
+        from tests.test_index_writable import run_index_writable_tests
+        run_index_writable_tests()
+        from tests.test_index_writable import (
+            PASS as _idxw_p, FAIL as _idxw_f, SKIP as _idxw_s,
+        )
+        PASS.extend(_idxw_p)
+        FAIL.extend(_idxw_f)
+        SKIP.extend(_idxw_s)
         # T04(a)：检索前缀协议（默认空前缀 = 现役零变化）—— 纯合成，任何模式都跑
         from tests.test_prefix_protocol import run_prefix_tests
         run_prefix_tests()

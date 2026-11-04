@@ -14,6 +14,11 @@ const I18N_EN = {
   "Kavira · 随身知识库": "Kavira · Portable Knowledge Base",
   "随身知识库": "Portable Knowledge Base",
   "初始化中…": "Initializing…",
+  "初始化失败": "Initialization failed",
+  "索引状态读取失败（服务无响应或初始化异常），请查看日志":
+    "Could not read indexing status (service not responding or failed to initialize). Check the log.",
+  "若提示资料库不可写：请检查该目录权限，或在设置中更换资料目录":
+    "If it says the library is not writable: check that folder's permissions, or pick another library folder in Settings.",
   "本地智能搜索 —": "Local semantic search —",
   "AI 对话 —": "AI Chat —",
   "授权 —": "License —",
@@ -743,10 +748,19 @@ function applyStatus(st) {
   S.ready = !!(d && d.ready);
   const cR = $("#chipReady"), cE = $("#chipEmbed"), cA = $("#chipAI"), cS = $("#chipSync");
 
-  cR.textContent = S.ready ? t("已就绪") : t("初始化中…");
-  cR.className = "chip " + (S.ready ? "on" : "off");
-
-  if (!S.ready) return;
+  if (!S.ready) {
+    // 区分「还在初始化」和「初始化失败」—— 后者必须说明原因。
+    // 否则服务在跑、库没打开时，界面会永远停在「初始化中…」，用户只会以为卡死。
+    const bootErr = d && d.boot_error;
+    cR.textContent = bootErr ? t("初始化失败") : t("初始化中…");
+    cR.className = "chip " + (bootErr ? "warn" : "off");
+    cR.title = bootErr || "";
+    renderAlerts(d);                                  // 失败原因 → 红色告警条
+    if (bootErr && !S.bootErrShown) { S.bootErrShown = true; toast(bootErr, 8000); }
+    return;
+  }
+  cR.textContent = t("已就绪");
+  cR.className = "chip on";
 
   const emb = d.embedding || {}, ai = d.ai || {}, syn = d.sync || {}, db = d.db || {};
   const vecOK = db.vec_ready && !emb.signature_mismatch;
@@ -818,6 +832,17 @@ function renderEmptyGuide(d) {
 function renderAlerts(d) {
   const box = $("#alerts");
   const items = [];
+  // 初始化失败（如资料库不可写）必须置顶显示：这是整机不可用的原因，
+  // 不能只留在控制台或一个一闪而过的弹窗里。
+  if (d && d.boot_error) {
+    // 后端给的是技术原因（含真实路径），这里补一句可执行的引导；
+    // 英文界面下 t() 返回英文，用户至少知道下一步做什么。
+    items.push({
+      cls: "err",
+      text: d.boot_error + " — " +
+        t("若提示资料库不可写：请检查该目录权限，或在设置中更换资料目录"),
+    });
+  }
   if (d && d.vec_healing) {
     // 自愈中：只给中性提示，不吓人 —— 换过嵌入模型后首次启动会短暂出现，完成后自动消失
     items.push({ cls: "", text: t("正在后台重建向量索引，完成后自动恢复智能搜索（无需任何操作）。") });
@@ -1040,22 +1065,36 @@ function handleFrame(f, bub) {
   function watchIndexStatus(hintEl) {
     stopIndexPoll();
     const deadline = Date.now() + 10 * 60 * 1000;
+    let failStreak = 0;
     indexPollTimer = setInterval(async function () {
       let d;
       try {
         const r = await api("/api/index/status");
         d = r.data || {};
+        failStreak = 0;
       } catch (e) {
-        stopIndexPoll();          // 服务已停（启动窗口被关）：别再刷错误
+        // 单次失败可能只是初始化期抖动；**连续 3 次**说明服务真的答不上来。
+        // 旧实现一遇错就静默 stopIndexPoll()，于是界面永远停在「导入中」——
+        // 用户看到的是「一直不完成」，实际上是查询早就失败了（2026-11-04 实机）。
+        failStreak++;
+        if (failStreak < 3) return;
+        stopIndexPoll();
+        const msg = t("索引状态读取失败（服务无响应或初始化异常），请查看日志");
+        if (hintEl) hintEl.textContent = "⚠ " + msg;
+        toast(msg, 6000);
         return;
       }
       const pending = Number(d.pending || 0);
       if (pending <= 0) {
         stopIndexPoll();
         const errs = (d.errors || []).length;
-        if (hintEl) hintEl.textContent = errs
-          ? "⚠ " + t("索引完成，但有 {0} 个错误", errs)
-          : "✅ " + t("索引完成");
+        if (hintEl) {
+          hintEl.textContent = errs
+            ? "⚠ " + t("索引完成，但有 {0} 个错误", errs)
+            : "✅ " + t("索引完成");
+          // 具体错误（例如「数据库只读」）放 title：悬停即可看到，不必翻日志
+          if (errs && d.errors && d.errors[0]) hintEl.title = String(d.errors[0]);
+        }
         toast(errs ? t("索引完成，但有 {0} 个错误", errs) : "✅ " + t("索引完成"), errs ? 5000 : 2600);
         await loadNotes();        // 索引完成后才进 documents 表，此时刷新才看得到
         return;

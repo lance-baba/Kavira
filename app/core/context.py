@@ -62,6 +62,9 @@ class AppContext:
     notes: list[str] = field(default_factory=list)      # 系统已自愈 → 设置页「运行详情」
     started_at: float = 0.0
     boot_report: dict = field(default_factory=dict)
+    #: boot 失败的人话原因。**必须能被 /api/status 读到**：
+    #: 否则界面只会永远停在「初始化中…」，用户完全不知道卡在哪（2026-11-04 实机）。
+    boot_error: str = ""
     _boot_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     # 索引结构升级状态（由 boot 的版本检查填写）
     _needs_full_rebuild: bool = False
@@ -85,6 +88,26 @@ class AppContext:
 
             t0 = time.time()
             paths.ensure_dirs()
+
+            # 0.5) 资料库可写性守卫（launcher 已先做一次；本条覆盖「直接调 boot」的入口）。
+            #      顺序极重要：**必须在 wal_self_heal / 建表之前** —— 一旦 SQLite 先碰到
+            #      只读的 cache.db，就会抛出那句用户看不懂的
+            #      "attempt to write a readonly database"。
+            _idx = db_mod.resolve_index_db(db_path)
+            if not _idx.get("ok"):
+                raise RuntimeError("资料库不可写：" + str(_idx.get("reason") or ""))
+            if _idx.get("relocated"):
+                # 索引改落本机：资料库与笔记一个字节都没动，用户不需要做任何事，
+                # 但必须让他知道「索引暂存本机」—— 否则换机后发现检索要重建会困惑。
+                paths.bind_index_db(_idx["db_path"])
+            if paths.INDEX_DB_OVERRIDE is not None:
+                self.warnings.append(DeferredMsg(
+                    "索引暂存到本机：{path}（资料库里的索引文件不可写，笔记与全文检索不受影响）",
+                    path=str(paths.CACHE_DB),
+                ))
+            if _idx.get("moved"):
+                log.warning("不可写的索引文件已隔离，本次启动将重建（笔记不受影响）: %s",
+                            _idx["moved"])
 
             # 1) WAL 残留自愈（必须在任何连接建立之前）
             healed = db_mod.wal_self_heal(db_path)
@@ -441,7 +464,12 @@ class AppContext:
 
     def status(self, probe: bool = False) -> dict:
         if self.db is None:
-            return {"ready": False}
+            # 未初始化完成：把**失败原因**一并给出。前端据此显示错误横幅，
+            # 而不是无限停在「初始化中…」（服务在跑、库没打开时最容易被误判为卡死）。
+            out: dict = {"ready": False}
+            if self.boot_error:
+                out["boot_error"] = self.boot_error
+            return out
         stats = self.db.stats()
         sig = self.db.get_signature()
         gw_state = self.gateway.state if self.gateway else None

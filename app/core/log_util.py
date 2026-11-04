@@ -101,6 +101,26 @@ def ensure_utf8_console() -> None:
             pass      # 流不支持重配置（如被替换为自定义对象）时静默跳过
 
 
+def _fallback_log_path():
+    """资料库不可写时的日志落点 —— 落 **App 内**的 logs/。
+
+    为什么必须有：日志默认写在 Library（``data/kavira.log``）。一旦 Library 不可写
+    （只读盘 / Documents 被策略锁 / 属主不对），**故障现场就没有任何日志可查**，
+    而这恰恰是最需要日志的时候（2026-11-04 客户机首装即遇到）。
+    App 目录只要能启动就一定能读；写不了就没辙，但不能连试都不试。
+    """
+    return paths.BASE_DIR / "logs" / "kavira.log"
+
+
+def _open_file_handler(target) -> RotatingFileHandler:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fh = RotatingFileHandler(
+        target, maxBytes=MAX_LOG_BYTES, backupCount=MAX_LOG_BACKUPS, encoding="utf-8"
+    )
+    fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
+    return fh
+
+
 def setup(level: str = "INFO") -> logging.Logger:
     global _configured
     logger = logging.getLogger(_LOGGER_NAME)
@@ -114,17 +134,13 @@ def setup(level: str = "INFO") -> logging.Logger:
     console.setFormatter(fmt)
     logger.addHandler(console)
 
-    try:
-        paths.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        fh = RotatingFileHandler(
-            paths.LOG_FILE, maxBytes=MAX_LOG_BYTES,
-            backupCount=MAX_LOG_BACKUPS, encoding="utf-8"
-        )
-        fh.setFormatter(fmt)
-        logger.addHandler(fh)
-    except OSError:
-        # U 盘只读/被占用时不得因为日志而阻断启动
-        pass
+    # Library 优先 → App 内 logs/ 兜底 → 纯控制台。日志绝不允许阻断启动。
+    for target in (paths.LOG_FILE, _fallback_log_path()):
+        try:
+            logger.addHandler(_open_file_handler(target))
+            break
+        except OSError:
+            continue
 
     logger.propagate = False
     _configured = True
@@ -150,18 +166,14 @@ def retarget_log() -> bool:
                 h.close()
             except Exception:  # noqa: BLE001 - 关不掉也不该影响后续
                 pass
-    try:
-        paths.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        fh = RotatingFileHandler(
-            paths.LOG_FILE, maxBytes=MAX_LOG_BYTES,
-            backupCount=MAX_LOG_BACKUPS, encoding="utf-8"
-        )
-        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
-        logger.addHandler(fh)
-        _attach_redacting_formatter(logger)   # 新 handler 同样要过脱敏
-        return True
-    except OSError:
-        return False
+    for target in (paths.LOG_FILE, _fallback_log_path()):
+        try:
+            logger.addHandler(_open_file_handler(target))
+            _attach_redacting_formatter(logger)   # 新 handler 同样要过脱敏
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def _attach_redacting_formatter(logger: logging.Logger) -> None:

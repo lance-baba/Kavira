@@ -96,6 +96,26 @@ WAL_FILE: Path = DATA_DIR / "cache.db-wal"
 SHM_FILE: Path = DATA_DIR / "cache.db-shm"
 CHROME_PROFILE_DIR: Path = DATA_DIR / "temp_chrome_profile"
 
+#: 索引库位置覆盖（``None`` = 用 Library 根下的 cache.db）。
+#:
+#: 只有一种情况会非空：Library 里的 index 文件**写不进去**（属主/ACL/只读/占用），
+#: 启动器把它降级到本机 ``%LOCALAPPDATA%\Kavira\cache``。
+#: 索引是可全量重建的派生物，没有任何理由因为它而让整机不可用（2026-11-04 实机）。
+INDEX_DB_OVERRIDE: Path | None = None
+
+
+def bind_index_db(target: Path | None) -> Path:
+    """把索引库切到 ``target``（``None`` = 回到 Library 根），同步 ``-wal``/``-shm``。
+
+    ⚠ 必须三个一起改：只改 ``CACHE_DB`` 不改侧车路径，诊断/清理/自愈都会指着旧位置。
+    """
+    global CACHE_DB, WAL_FILE, SHM_FILE, INDEX_DB_OVERRIDE
+    INDEX_DB_OVERRIDE = Path(target) if target else None
+    CACHE_DB = INDEX_DB_OVERRIDE or (DATA_DIR / "cache.db")
+    WAL_FILE = Path(str(CACHE_DB) + "-wal")
+    SHM_FILE = Path(str(CACHE_DB) + "-shm")
+    return CACHE_DB
+
 RUNTIME_DIR: Path = BASE_DIR / "runtime"
 
 # --- 随包本地嵌入资源（属于 App，**不属于 Library**）---
@@ -154,6 +174,36 @@ def ensure_dirs() -> None:
     """
     for d in (DATA_DIR, NOTES_DIR, SNAPSHOT_DIR, ORIGINALS_DIR, ASSETS_DIR, METADATA_DIR, RUNTIME_DIR):
         d.mkdir(parents=True, exist_ok=True)
+
+
+def probe_writable(target: Path) -> tuple[bool, str]:
+    """真实写入探针：在目录里建临时文件 → 写 → 删。
+
+    为什么不能用 ``os.access(path, os.W_OK)``：Windows 上「只读属性」「ACL 拒绝」
+    「OneDrive 按需占位」「UAC 虚拟化」都会让它给出**乐观**答案，而 SQLite 一写就抛
+    ``attempt to write a readonly database``（2026-11-04 客户机实测）。只有真写一次
+    才算证据。
+
+    返回 ``(True, "")``，或 ``(False, 人类可读原因)`` —— 原因里必须带**完整路径**，
+    否则用户无法自助处理。
+    """
+    d = Path(target)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"目录无法创建：{d}（{exc.strerror or exc}）"
+    probe = d / f".kavira-write-probe-{os.getpid()}"
+    try:
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        probe.unlink()
+        return True, ""
+    except OSError as exc:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, f"目录不可写：{d}（{exc.strerror or exc}）"
 
 
 def rel_to_data(p: Path) -> str:
@@ -225,9 +275,9 @@ def rebind(new_library: Path) -> Path:
     ORIGINALS_DIR = DATA_DIR / "originals"
     ASSETS_DIR = DATA_DIR / "assets"
     METADATA_DIR = DATA_DIR / "metadata"
-    CACHE_DB = DATA_DIR / "cache.db"
-    WAL_FILE = DATA_DIR / "cache.db-wal"
-    SHM_FILE = DATA_DIR / "cache.db-shm"
+    # 索引库：仍尊重启动期确定的降级位置 —— 迁移资料目录不该把「降级到本机缓存」
+    # 这个决定悄悄改回不可写的位置。
+    bind_index_db(INDEX_DB_OVERRIDE)
     CHROME_PROFILE_DIR = DATA_DIR / "temp_chrome_profile"
     LOG_FILE = DATA_DIR / "kavira.log"
     return DATA_DIR
