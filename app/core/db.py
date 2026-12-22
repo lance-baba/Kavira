@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from . import paths
@@ -142,7 +143,9 @@ def wal_self_heal(db_path: Path | None = None) -> bool:
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
             # RESTART: 刷回主库并重置 WAL 头，但不删除文件（保持连接可用）
-            conn.execute("PRAGMA wal_checkpoint(RESTART);")
+            if conn.execute("PRAGMA wal_checkpoint(RESTART);").fetchone()[0]:
+                log.warning("数据库仍忙，本次未完成启动检查点")
+                return False
             conn.commit()
         finally:
             conn.close()
@@ -239,6 +242,9 @@ def ensure_db_writable(db_path: Path | None = None) -> dict:
     return {"ok": True, "action": action, "moved": moved, "reason": ""}
 
 
+_session_indexes: set[Path] = set()
+
+
 def default_index_fallback() -> Path:
     """Library 索引不可写时的降级位置 —— 本机用户目录，通常必定可写。"""
     base = os.environ.get("LOCALAPPDATA") or str(Path.home())
@@ -265,9 +271,12 @@ def resolve_index_db(db_path: Path | None = None) -> dict:
     if explicit:
         return {"db_path": p, "relocated": False, **r}
 
-    fb = default_index_fallback() / "cache.db"
+    # 旧库可能没有 library_id，副本也可能共享它，盘符可重用。
+    # 每次挂载降级时独立建库，不读取历史公共缓存；正常退出清理本次临时索引。
+    fb = default_index_fallback() / f"session-{uuid.uuid4().hex}.db"
     r2 = ensure_db_writable(fb)
     if r2.get("ok"):
+        _session_indexes.add(fb)
         log.warning(
             "资料库索引不可写，已降级到本机索引缓存: %s（原因：%s）", fb, r.get("reason")
         )
@@ -576,41 +585,38 @@ class Database:
             with self._conns_lock:
                 conns = list(self._all_conns)
                 self._all_conns.clear()
-            fired = False
-            for c in conns:
-                try:
-                    if not fired:
-                        c.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                        c.commit()
-                        report["checkpoint"] = True
-                        fired = True
+            try:
+                if conns:
+                    c = conns[0]
                     if vacuum_if_fragmented and self._fragmented(c):
                         c.execute("VACUUM;")
-                        c.commit()
                         report["vacuum"] = True
-                except sqlite3.Error as exc:
-                    log.debug("关闭检查点异常（忽略）: %s", exc)
-                finally:
+                    # SQLITE_BUSY 通过结果第一列报告，并不一定抛出异常。
+                    row = c.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                    report["checkpoint"] = bool(row and row[0] == 0)
+                else:
+                    report["checkpoint"] = not wal_residue_bytes(self.path)
+            except sqlite3.Error as exc:
+                log.warning("数据库检查点失败: %s", exc)
+            finally:
+                for c in conns:
                     try:
                         c.close()
                     except sqlite3.Error:
-                        pass
-            self._local = threading.local()
+                        report["checkpoint"] = False
+                self._local = threading.local()
 
-        for suffix in ("-wal", "-shm"):
-            f = Path(str(self.path) + suffix)
-            try:
-                if f.exists() and f.stat().st_size >= 0:
-                    f.unlink(missing_ok=True)
-                    report["removed"].append(f.name)
-            except OSError:
-                pass
-        log.info(
-            "数据库已安全关闭 (checkpoint=%s vacuum=%s 清理=%s)",
-            report["checkpoint"],
-            report["vacuum"],
-            report["removed"] or "无残留",
-        )
+            # 只让 SQLite 管理 WAL/SHM，其他进程可能仍有读事务。
+            if self.path in _session_indexes and report["checkpoint"]:
+                try:
+                    if not any(Path(str(self.path) + x).exists() for x in ("-wal", "-shm")):
+                        self.path.unlink(missing_ok=True)
+                        report["removed"].append(self.path.name)
+                        _session_indexes.discard(self.path)
+                except OSError:
+                    log.warning("本次临时索引未能清理")
+        log.info("数据库连接已关闭 (checkpoint=%s vacuum=%s)",
+                 report["checkpoint"], report["vacuum"])
         return report
 
     @staticmethod

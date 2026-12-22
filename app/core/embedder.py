@@ -1,7 +1,7 @@
 """向量嵌入源解析（PRD 3.2 / 4.4）。
 
 三个正式来源 + 一个兜底：
-* ``local_onnx`` —— **随包** ONNX 嵌入（bge-small-zh-v1.5 INT8，onnxruntime CPU）。
+* ``local_onnx`` —— **随包** ONNX 嵌入（模型以随包资源为准，onnxruntime CPU）。
   资源由 ``resources/embedding/artifact.json`` 描述（见 :class:`EmbeddingResource`），
   Core 不认识发布文件名，只认识 id / 路径 / 维度 / 精度 / hash。
 * ``ollama``     —— 通过本地 Ollama 守护进程计算
@@ -31,7 +31,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import net_util, paths, proc as proc_mod
+from . import config, net_util, paths, proc as proc_mod
 from .log_util import get_logger
 
 
@@ -338,6 +338,8 @@ class OllamaEmbedder(BaseEmbedder):
         self.timeout = timeout
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        if not net_util.is_local_host(self.host):
+            raise RuntimeError("本地向量服务仅支持本机地址")
         status, data = net_util.http_post_json(
             net_util.join_url(self.host, "/api/embed"),
             {"model": self.model, "input": texts},
@@ -384,14 +386,23 @@ class OllamaEmbedder(BaseEmbedder):
 class ApiEmbedder(BaseEmbedder):
     source = "api"
 
-    def __init__(self, base_url: str, api_key: str, model: str, dim: int = 512, timeout: float = 30.0) -> None:
+    def __init__(self, base_url: str, api_key: str, model: str, dim: int = 512,
+                 timeout: float = 30.0, *, cfg_get=config.get) -> None:
         super().__init__(dim)
         self.base_url = net_util.normalize_base(base_url)
+        self.cfg_get = cfg_get
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        get = self.cfg_get
+        if (not config.cloud_allowed(get)
+                or str(get("AI", "embedding_source", "")).strip().lower() != "api"
+                or get("AI", "api_key", "") != self.api_key
+                or net_util.normalize_base(get("AI", "api_base_url", "")) != self.base_url
+                or get("AI", "embedding_model_name", "bge-small-zh-q4") != self.model):
+            raise RuntimeError("云端向量设置已变更，已停止请求，请重启以应用新设置")
         status, data = net_util.http_post_json(
             net_util.join_url(self.base_url, "/embeddings"),
             {"model": self.model, "input": texts, "encoding_format": "float"},
@@ -399,7 +410,7 @@ class ApiEmbedder(BaseEmbedder):
             timeout=self.timeout,
         )
         if status != 200 or not isinstance(data, dict):
-            raise RuntimeError(f"API embedding 失败: {status} {str(data)[:160]}")
+            raise RuntimeError(f"API embedding 失败: {status}")
         items = data.get("data") or []
         out = [list(map(float, it.get("embedding") or [])) for it in items]
         if not out:
@@ -890,7 +901,7 @@ def resolve(cfg_get, ollama_healthy=None) -> EmbedderResolution:
         requested = "auto"
 
     # 2) ollama
-    if requested in ("ollama", "auto"):
+    if requested in ("ollama", "auto") and net_util.is_local_host(ollama_host):
         probe = ollama_healthy
         if probe is None:
             def probe() -> bool:  # type: ignore[misc]
@@ -939,8 +950,10 @@ def resolve(cfg_get, ollama_healthy=None) -> EmbedderResolution:
             warnings.append("你指定使用 Ollama 嵌入源，但它当前不可用，已降级到其它来源")
 
     # 3) api
-    if requested in ("api", "auto") and api_key:
-        emb = ApiEmbedder(api_base, api_key, model_name, dim)
+    if requested == "api" and not config.cloud_allowed(cfg_get):
+        warnings.append("当前模式已禁用云端向量，请改用本地向量或词法检索")
+    elif requested == "api" and api_key:
+        emb = ApiEmbedder(api_base, api_key, model_name, dim, cfg_get=cfg_get)
         real = emb.probe_dim()  # 同样自动适配，杜绝「维度对不上 → 向量被禁用」
         if real:
             if real != dim:

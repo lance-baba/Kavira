@@ -46,7 +46,8 @@ address bar) and double-click "Start-Windows.bat" inside it.
 
     %LOCALAPPDATA%\Kavira\App
 
-On portable storage, always exit this way before unplugging the drive.
+Wait for the program to exit, then eject the drive through Windows.
+Keep it connected until Windows confirms that it is safe to remove.
 
 
 Add Your First Material

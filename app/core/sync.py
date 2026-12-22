@@ -35,7 +35,8 @@ IDLE_ROUNDS_BEFORE_BACKOFF = 3
 def prefix_hash(p: Path, size: int = PREFIX_BYTES) -> str:
     """前 4KB 快速哈希；优先 xxhash（可选依赖），缺失时回退 blake2b。"""
     try:
-        data = p.open("rb").read(size)
+        with p.open("rb") as f:
+            data = f.read(size)
     except OSError:
         return ""
     try:
@@ -59,6 +60,7 @@ class NoteSyncer:
         self._first_scan_done = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._initial: threading.Thread | None = None
         self._lock = threading.Lock()
         # rel_path -> {"mtime","size","prefix"}
         self._state: dict[str, dict] = {}
@@ -172,6 +174,8 @@ class NoteSyncer:
                   "deferred": 0, "already": 0}
 
         for rel, p in sorted(disk.items()):
+            if self._stop.is_set():
+                return report
             try:
                 st = p.stat()
             except OSError as exc:
@@ -226,6 +230,9 @@ class NoteSyncer:
                     report["errors"].append(f"{rel}: {result.get('error')}")
                     self._note_error(f"{rel}: {result.get('error')}")
             self._tick()
+
+        if self._stop.is_set():
+            return report
 
         # ---- 重命名 / 删除 -> 孤儿切片回收 ----
         known = set(self._state.keys())
@@ -382,8 +389,9 @@ class NoteSyncer:
             self._stop.clear()
             self._thread = threading.Thread(target=self._loop, name="note-syncer", daemon=True)
             self._thread.start()
-        if run_now:
-            threading.Thread(target=self._safe_initial_scan, daemon=True).start()
+            if run_now:
+                self._initial = threading.Thread(target=self._safe_initial_scan, daemon=True)
+                self._initial.start()
 
     def _safe_initial_scan(self) -> None:
         try:
@@ -391,11 +399,14 @@ class NoteSyncer:
         except Exception as exc:  # noqa: BLE001
             log.error("首次全量扫描异常: %s", exc)
 
-    def stop(self, timeout: float = 3.0) -> None:
-        self._stop.set()
-        t = self._thread
-        if t and t.is_alive():
-            t.join(timeout=timeout)
+    def stop(self, timeout: float | None = None) -> None:
+        with self._lock:
+            self._stop.set()
+            for t in (self._thread, self._initial):
+                if t and t.is_alive():
+                    t.join(timeout=timeout)
+                    if t.is_alive():
+                        raise TimeoutError("同步尚未结束")
 
     def status(self) -> dict:
         return {

@@ -160,12 +160,13 @@ def note_evidence(h: "Handler", rel: str, parent_id: str) -> None:
     src_cols = (", COALESCE(pb.source_start_line,0) AS s_line, "
                 "COALESCE(pb.source_end_line,0) AS e_line") if has_src else                (", 0 AS s_line, 0 AS e_line")
     row = db.query_one(
-        """SELECT pb.content, pb.section_path, d.rel_path""" + src_cols + """
+        """SELECT pb.content, pb.section_path, d.rel_path, d.doc_id""" + src_cols + """
            FROM parent_blocks pb JOIN documents d ON d.doc_id = pb.doc_id
            WHERE pb.parent_id = ?""",
         (parent_id,),
     )
-    if row is None:
+    from ..core import collections
+    if row is None or collections.is_trashed(row["doc_id"]):
         h._send_json({"code": 404, "message": t("证据块不存在（索引可能已重建）")}, 404)
         return
     if row["rel_path"] != rel:

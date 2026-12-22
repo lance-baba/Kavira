@@ -418,16 +418,6 @@ def save_markdown(
     paths.NOTES_DIR.mkdir(parents=True, exist_ok=True)
     # target_path 用于「更新已有」：沿用原文件名，避免同一页面变成两篇笔记
     target = Path(target_path) if target_path else paths.NOTES_DIR / _safe_name(url, when)
-    # 自动命名的时间戳只到秒：同一秒内抓两次会撞名，**静默覆盖**掉前一篇。
-    # （写测试时实测到：连续两次抓取只留下 1 个文件。）
-    # 撞名时改加数字后缀；显式指定 target_path（更新已有）时不改，那种覆盖是预期的。
-    if target_path is None and target.exists():
-        for _n in range(2, 100):
-            cand = target.with_name(f"{target.stem}-{_n}{target.suffix}")
-            if not cand.exists():
-                target = cand
-                break
-
     fields = {
         "title": title or url,
         "source_url": url,
@@ -445,7 +435,10 @@ def save_markdown(
     fm = _frontmatter(fields)
     content = f"{fm}\n\n# {title or url}\n\n{body.strip()}\n"
     # 真相源必须原子写：半截笔记比没有笔记更糟（原内容已被截断）
-    atomic_io.atomic_write_text(target, content)
+    if target_path is None:
+        target = atomic_io.save_new(target, content)
+    else:
+        atomic_io.atomic_write_text(target, content)
 
     # 留存原始 HTML：让「原版预览」能用沙箱 iframe 还原网页原本的观感
     if html_text:
@@ -459,7 +452,7 @@ def save_snapshot(url: str, html_text: str, when: datetime | None = None) -> Pat
     snap = paths.SNAPSHOT_DIR / _safe_name(url, when).replace(".md", ".html")
     header = f"<!-- 原始快照 source_url={url} captured_at={when:%Y-%m-%d %H:%M:%S} -->\n"
     try:
-        atomic_io.atomic_write_text(snap, header + html_text)
+        snap = atomic_io.save_new(snap, header + html_text)
     except OSError as exc:
         log.error("快照写入失败: %s", exc)
     return snap
@@ -468,7 +461,7 @@ def save_snapshot(url: str, html_text: str, when: datetime | None = None) -> Pat
 #: 刚剪藏、**索引还在后台队列里**的来源 URL → {rel_path, title, normalized_url}。
 #: ``indexer.find_by_normalized_url`` 读的是 doc_meta，索引落库后才有；没有这层内存
 #: 兜底的话，「连续抓同一个页面」会在索引完成的窗口里失去重复提示，白白多出一篇。
-_PENDING_CAPTURES: dict[str, dict] = {}
+_PENDING_CAPTURES: dict[tuple[int, str], dict] = {}
 _PENDING_LIMIT = 200
 _PENDING_GUARD = threading.Lock()
 
@@ -483,7 +476,7 @@ def _remember_pending_capture(url: str, result: CaptureResult) -> None:
     if not norm:
         return
     with _PENDING_GUARD:
-        _PENDING_CAPTURES[norm] = {
+        _PENDING_CAPTURES[paths.LIBRARY_GENERATION, norm] = {
             "rel_path": result.file_path,
             "title": result.title or url,
             "normalized_url": norm,
@@ -503,7 +496,7 @@ def _pending_duplicate(db, url: str) -> dict | None:
     if not norm or db is None:
         return None
     with _PENDING_GUARD:
-        ent = _PENDING_CAPTURES.get(norm)
+        ent = _PENDING_CAPTURES.get((paths.LIBRARY_GENERATION, norm))
     if not ent:
         return None
     # 索引已完成（DB 里已有这篇）→ 交给 DB 判定，清掉内存记录
@@ -514,7 +507,7 @@ def _pending_duplicate(db, url: str) -> dict | None:
         row = None
     if row:
         with _PENDING_GUARD:
-            _PENDING_CAPTURES.pop(norm, None)
+            _PENDING_CAPTURES.pop((paths.LIBRARY_GENERATION, norm), None)
         return None
     return dict(ent)
 
@@ -530,7 +523,8 @@ def _queue_index(result: CaptureResult, db, embedder=None, source_url: str = "")
     from . import index_bg  # noqa: PLC0415 - 避免导入期循环依赖
 
     try:
-        index_bg.submit(db, Path(result.abs_path), embedder)
+        if not index_bg.submit(db, Path(result.abs_path), embedder):
+            raise RuntimeError("正在退出，重新打开后将补建索引")
         result.indexed = False
         result.pending = True
         result.chunks = 0
@@ -719,7 +713,7 @@ def save_manual_note(title: str, body: str, db=None, embedder=None, source: str 
             "doc_type": source,
         }
     )
-    atomic_io.atomic_write_text(target, f"{fm}\n\n# {title}\n\n{body}\n")
+    target = atomic_io.save_new(target, f"{fm}\n\n# {title}\n\n{body}\n")
 
     result = CaptureResult(
         True, "success", title=title, file_path=paths.rel_to_data(target),
@@ -755,14 +749,7 @@ def save_original(stem: str, ext: str, data: bytes) -> str:
         # 否则 `../../evil` / `C:\Windows\x` / UNC 都能写出允许目录之外。
         safe_stem = file_guard.safe_filename(stem, default="original")
         target = file_guard.safe_join(paths.ORIGINALS_DIR, f"{safe_stem}{ext}")
-        # 撞名不静默覆盖：同名导入保留两份（此前已抓到过「同一秒覆盖」的真实 bug）
-        if target.exists():
-            for _i in range(2, 100):
-                cand = target.with_name(f"{target.stem}-{_i}{ext}")
-                if not cand.exists():
-                    target = cand
-                    break
-        atomic_io.atomic_write_bytes(target, data)
+        target = atomic_io.save_new(target, data)
         return f"originals/{target.name}"
     except file_guard.FileGuardError as exc:
         log.warning("原件文件名被安全策略拒绝 %s%s: %s", stem, ext, exc.code)
@@ -897,9 +884,6 @@ def import_document(
     safe_stem = _NAME_SAFE_RE.sub("-", stem)[:60].strip("-") or "imported"
     paths.NOTES_DIR.mkdir(parents=True, exist_ok=True)
     target = paths.NOTES_DIR / f"{safe_stem}.md"
-    if target.exists() and not overwrite:
-        target = paths.NOTES_DIR / f"{safe_stem}_{datetime.now():%Y%m%d_%H%M%S}.md"
-
     body = conv.markdown.strip()
     if body.lstrip().startswith("---"):
         text = body + "\n"                      # 转换结果自带 frontmatter（如 .md 原样导入）
@@ -918,7 +902,10 @@ def import_document(
         text = f"{fm}\n\n{body}\n"
 
     try:
-        atomic_io.atomic_write_text(target, text)
+        if overwrite:
+            atomic_io.atomic_write_text(target, text)
+        else:
+            target = atomic_io.save_new(target, text)
     except OSError as exc:
         return CaptureResult(False, "error",
                              message=t("写入失败：{exc}", exc=exc))

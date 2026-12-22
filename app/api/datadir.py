@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -83,8 +82,7 @@ def handle_post(h: "Handler", path: str) -> bool:
             set_lang(lang)
             dd_mod.migrate(target)
 
-        threading.Thread(target=_migrate_worker,
-                         name="datadir-migrate", daemon=True).start()
+        h.server.start_job("datadir-migrate", _migrate_worker)
         h._send_json({"code": 202, "message": t("资料迁移任务已启动，请留意进度提示")})
         return True
     return False

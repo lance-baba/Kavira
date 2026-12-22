@@ -15,7 +15,7 @@ r"""Collections（资料集）—— 用户对文档的组织层（durable 用�
 
 ## 不变量（与 ADR 一致）
 
-1. 默认检索仍全局；本模块**不参与** search / ask / indexer。
+1. 分类不改变检索范围，回收站中的文档不参与新检索。
 2. 删除类目**绝不删除文档**（只清 membership）。
 3. 用户组织状态属 durable 数据，只存这里（可重建的 ``cache.db`` 不放）。
 4. ``doc_id`` 由 ``chunker.doc_id_for(rel_path)`` 决定（现有最可用身份）；
@@ -24,6 +24,8 @@ r"""Collections（资料集）—— 用户对文档的组织层（durable 用�
 from __future__ import annotations
 
 import json
+import threading
+from functools import wraps
 import time
 import uuid
 from pathlib import Path
@@ -60,13 +62,16 @@ def _empty_store() -> dict:
 
 
 def _normalize(data: object) -> dict:
-    """把读入的 JSON 归一化成合法结构（缺字段补默认，类型错则丢弃该项）。
+    """归一化 JSON，回收站结构异常时停止读取，避免已删除资料重新可见。
 
     只保证顶层字段齐全、类型正确；**不改写**已有条目的语义。
     """
     store = _empty_store()
     if not isinstance(data, dict):
-        return store
+        raise StoreCorruptedError("资料分类文件无效")
+    trash = data.get("trash", [])
+    if not isinstance(trash, list) or not all(isinstance(d, str) for d in trash):
+        raise StoreCorruptedError("回收站记录无效")
     cols = data.get("collections")
     if isinstance(cols, list):
         store["collections"] = [
@@ -111,11 +116,28 @@ _CACHE: dict = {"data": None, "mtime_ns": -1, "size": -1}
 def _cache_valid(p: Path, st) -> bool:
     if _CACHE["data"] is None:
         return False
-    return (st.st_mtime_ns == _CACHE["mtime_ns"]
-            and st.st_size == _CACHE["size"]
-            and p.is_file())
+    return (_CACHE.get("path") == (paths.LIBRARY_GENERATION, p)
+            and st.st_mtime_ns == _CACHE["mtime_ns"] and st.st_size == _CACHE["size"])
 
 
+_store_lock = threading.RLock()
+
+
+def _serialized(func):
+    """把同一进程的读改写串起来，防止同时操作丢掉已写入的回收站标记。"""
+    @wraps(func)
+    def locked(*args, **kwargs):
+        with _store_lock:
+            return func(*args, **kwargs)
+    return locked
+
+
+def trash_ids() -> frozenset[str]:
+    with _store_lock:
+        return frozenset(load_store()["trash"])
+
+
+@_serialized
 def load_store() -> dict:
     """读取 store（命中内存缓存时不碰磁盘）。
 
@@ -128,31 +150,39 @@ def load_store() -> dict:
     这一对，调用方**不得**长期持有或跨请求缓存本函数的结果。
     """
     p = store_path()
-    if not p.is_file():
-        _CACHE.update(data=None, mtime_ns=-1, size=-1)
-        return _empty_store()
     try:
         st = p.stat()
+    except FileNotFoundError:
+        _CACHE.update(data=None, mtime_ns=-1, size=-1)
+        return _empty_store()
+    except OSError as exc:
+        raise StoreCorruptedError(str(exc)) from exc
+    try:
         if _cache_valid(p, st):
             return _CACHE["data"]
         raw = p.read_text(encoding="utf-8")
         data = _normalize(json.loads(raw))
     except (OSError, ValueError) as exc:  # noqa: BLE001
         raise StoreCorruptedError(str(exc)) from exc
-    _CACHE.update(data=data, mtime_ns=st.st_mtime_ns, size=st.st_size)
+    _CACHE.update(path=(paths.LIBRARY_GENERATION, p), data=data, mtime_ns=st.st_mtime_ns, size=st.st_size)
     return data
 
 
+@_serialized
 def save_store(data: dict) -> None:
     """原子写回 store（同目录临时文件 → fsync → os.replace），并刷新内存缓存。"""
     text = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     p = store_path()
-    atomic_write_text(p, text, newline="")
+    try:
+        atomic_write_text(p, text, newline="")
+    except OSError:
+        _CACHE.update(data=None, mtime_ns=-1, size=-1)
+        raise
     # 写完立刻把缓存指到这份新数据：data 就是 load_store() 给的那个对象，
     # 下一次 load 命中缓存时看到的就是刚落盘的版本。
     try:
         st = p.stat()
-        _CACHE.update(data=data, mtime_ns=st.st_mtime_ns, size=st.st_size)
+        _CACHE.update(path=(paths.LIBRARY_GENERATION, p), data=data, mtime_ns=st.st_mtime_ns, size=st.st_size)
     except OSError:
         _CACHE.update(data=None, mtime_ns=-1, size=-1)
 
@@ -165,6 +195,7 @@ def list_all() -> dict:
     return load_store()
 
 
+@_serialized
 def create_collection(name: str) -> dict:
     name = (name or "").strip()
     if not name:
@@ -176,6 +207,7 @@ def create_collection(name: str) -> dict:
     return item
 
 
+@_serialized
 def rename_collection(collection_id: str, name: str) -> dict:
     name = (name or "").strip()
     if not name:
@@ -189,6 +221,7 @@ def rename_collection(collection_id: str, name: str) -> dict:
     raise CollectionNotFound(collection_id)
 
 
+@_serialized
 def delete_collection(collection_id: str) -> None:
     """删除类目 —— **只清 membership，绝不删除任何文档**。"""
     data = load_store()
@@ -208,6 +241,7 @@ def delete_collection(collection_id: str) -> None:
 # --------------------------------------------------------------------------- #
 # 成员关系（多对多）
 # --------------------------------------------------------------------------- #
+@_serialized
 def assign(doc_id: str, collection_ids: list[str]) -> dict:
     """把文档的类目集合整体设为 ``collection_ids``（去重、过滤不存在的 id）。"""
     if not doc_id:
@@ -235,6 +269,7 @@ def collections_of(doc_id: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 # 显示标题（只存此处，不改文件）
 # --------------------------------------------------------------------------- #
+@_serialized
 def set_display_title(doc_id: str, title: str) -> str:
     if not doc_id:
         raise ValueError(t("缺少 doc_id"))
@@ -251,6 +286,7 @@ def set_display_title(doc_id: str, title: str) -> str:
 # --------------------------------------------------------------------------- #
 # 软删除 / 回收站（删除 ≠ 物理删除）
 # --------------------------------------------------------------------------- #
+@_serialized
 def trash_doc(doc_id: str) -> None:
     if not doc_id:
         raise ValueError(t("缺少 doc_id"))
@@ -260,12 +296,14 @@ def trash_doc(doc_id: str) -> None:
     save_store(data)
 
 
+@_serialized
 def restore_doc(doc_id: str) -> None:
     data = load_store()
     data["trash"] = [x for x in data["trash"] if x != doc_id]
     save_store(data)
 
 
+@_serialized
 def purge_doc(doc_id: str) -> None:
     """彻底抹掉一个文档在 Collections 里的**全部痕迹**（回收站的最后一站）。
 

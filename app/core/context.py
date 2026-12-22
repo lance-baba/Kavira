@@ -71,6 +71,7 @@ class AppContext:
     #: 签名不兼容 → 后台**自动**重建向量（用户无感的自愈，见 ``_heal_vectors``）
     _needs_vec_rebuild: bool = False
     _shutting_down: bool = False      # 初始化期间收到退出请求时置位，供 boot 提前收手
+    _heal_thread: threading.Thread | None = field(default=None, repr=False)
     _migration: dict = field(default_factory=dict)
     #: 离线授权状态（boot 时重算设备指纹并验签；见 app/core/license.py）。
     #  只读快照，供 /api/status 的顶栏与设置页展示；**不参与任何功能放行**。
@@ -86,6 +87,8 @@ class AppContext:
             if self.db is not None:
                 return self.boot_report
 
+            self._shutting_down = False
+            index_bg.start()
             t0 = time.time()
             paths.ensure_dirs()
 
@@ -230,8 +233,9 @@ class AppContext:
             #      ⚠ 测试模式（KAVIRA_TEST_MODE）不自愈 —— 后台重建会干扰用例断言，
             #         因此既有 Release Gate 行为完全不变。
             if self._needs_vec_rebuild and not os.environ.get("KAVIRA_TEST_MODE"):
-                threading.Thread(target=self._heal_vectors,
-                                 name="vec-selfheal", daemon=True).start()
+                self._heal_thread = threading.Thread(target=self._heal_vectors,
+                                                     name="vec-selfheal", daemon=True)
+                self._heal_thread.start()
 
             # 7) 预解析一次 AI 提供方，让状态面板显示「真实可用」而非初始占位值。
             #    注意 resolve_provider 只返回结果，必须手动回写 last_provider。
@@ -309,26 +313,24 @@ class AppContext:
         # 先置位：boot 线程可能在初始化中途，它据此提前收手，
         # 避免去操作马上要被置空的 gateway / db（实测会抛 AttributeError）。
         self._shutting_down = True
-        # 后台索引只是「尽快把文档变可检索」，不是数据本身：退出时立刻停手，
-        # 免得用户点了安全退出、拔盘时还有线程在写向量。
-        try:
+        with self._boot_lock:
             index_bg.stop()
-        except Exception as exc:  # noqa: BLE001
-            log.debug("后台索引停止异常（可忽略）: %s", exc)
-        if self.syncer is not None:
-            try:
+            if self.syncer is not None:
                 self.syncer.stop()
                 report["syncer"] = True
-            except Exception as exc:  # noqa: BLE001
-                log.error("同步器停止异常: %s", exc)
-            self.syncer = None
-        if self.db is not None:
-            report["db"] = self.db.checkpoint_and_close()
-            db_mod._db = None  # noqa: SLF001 - 释放全局单例，保证下次启动重新自愈
-            self.db = None
-        self.gateway = None
-        self.embedder = None
-        log.info("应用上下文已安全退出")
+                self.syncer = None
+            if self._heal_thread is not None:
+                self._heal_thread.join()
+                self._heal_thread = None
+            if self.db is not None:
+                report["db"] = self.db.checkpoint_and_close()
+                if self.db.path == paths.INDEX_DB_OVERRIDE:
+                    paths.bind_index_db(None)
+                db_mod._db = None
+                self.db = None
+            self.gateway = None
+            self.embedder = None
+            log.info("应用上下文已关闭")
         return report
 
     def rebuild_index(self, recreate_vec: bool = False) -> dict:
@@ -476,7 +478,7 @@ class AppContext:
         # 顶栏「AI 对话」标签：按当前配置 + 就绪状态实时推导（详见下方 "resolved" 注释）
         mode = config.get_str("AI", "provider", "auto").strip().lower()
         readiness = self.ai_readiness(probe=probe)
-        has_key = bool(config.get_str("AI", "api_key", ""))
+        has_key = config.cloud_allowed() and bool(config.get_str("AI", "api_key", ""))
         if mode == "offline":
             resolved_now = "offline"
         elif mode == "api":

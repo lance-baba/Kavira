@@ -36,6 +36,12 @@ def handle_post(h: "Handler", path: str) -> bool:
     if path != "/api/config":
         return False
     body = h._read_json()
-    updated = config.update(body.get("data") or body, persist=True)
-    h._send_json({"code": 200, "message": t("配置已保存"), "data": updated})
+    try:
+        updated = config.update(body.get("data") or body, persist=True)
+    except OSError:
+        h._send_json({"code": 500, "message": t(
+            "设置未保存，已暂停云端请求。请检查磁盘空间和写入权限后重新保存，重启仍会使用原设置。"
+        )}, 500)
+        return True
+    h._send_json({"code": 200, "message": t("配置已保存"), "data": redact_mod.mask_config(updated)})
     return True

@@ -422,12 +422,15 @@ const I18N_EN = {
   "若迟迟没有开始下载，可以再点一次；打包失败的临时文件会在下次导出前自动清理。":
     "If the download does not start, click again; leftover files from failed packs are cleaned up before the next export.",
   "状态已刷新": "Status refreshed",
-  "将执行 WAL 检查点并释放数据库锁，确保 U 盘可直接拔出。\n\n确定要安全退出吗？":
-    "This runs a WAL checkpoint and releases database locks so the USB drive can be unplugged safely.\n\nShut down safely?",
+  "退出前会等待正在进行的写入。使用移动设备时，请再通过 Windows 安全弹出。\n\n确定退出吗？":
+    "Wait for writes to finish, then eject the drive through Windows.\n\nExit now?",
   "退出请求失败：{0}": "Shutdown request failed: {0}",
-  "已完成安全退出": "Safe shutdown complete",
-  "WAL 已刷回主库、临时文件已清理，现在可以安全拔出 U 盘。":
-    "WAL has been flushed to the main database and temporary files cleaned up. You can safely unplug the USB drive.",
+  "资料库已关闭": "Library closed",
+  "设置未保存，已取消测试。": "Settings were not saved. Test cancelled.",
+  "正在等待写入完成，请勿拔盘。": "Waiting for writes to finish. Keep the drive connected.",
+  "未确认退出，请勿拔盘。": "Shutdown unconfirmed. Keep the drive connected.",
+  "请等待程序退出，再使用 Windows 安全弹出设备。系统确认后才可拔盘。":
+    "Wait for Kavira to exit, then eject the drive through Windows. Disconnect only after Windows confirms.",
 
   /* ---- 设置项：分组标题与说明 ---- */
   "AI 对话模型": "AI chat model",
@@ -454,8 +457,8 @@ const I18N_EN = {
 
   /* ---- 设置项：字段标签与说明 ---- */
   "AI 模式": "AI mode",
-  "「自动」最省心：优先用本地 Ollama（免费、离线），不行再走云端 API，都没有就纯离线检索。":
-    "\"Auto\" is the easiest: prefer local Ollama (free, offline), fall back to a cloud API, and otherwise use offline retrieval only.",
+  "自动模式优先使用本机 Ollama。配置密钥后可回退云端，发送问题、相关片段和近期对话。网页摘要只用本机 Ollama。":
+    "Auto prefers local Ollama. With a key, it can send your question, excerpts and recent chat to the cloud. Web summaries use local Ollama only.",
   "自动（推荐）": "Auto (recommended)",
   "只用本地 Ollama": "Local Ollama only",
   "只用云端 API": "Cloud API only",
@@ -484,8 +487,8 @@ const I18N_EN = {
   "整轮注入上限（字）": "Max characters per turn",
   "一次回答里，所有背景段加起来的字符上限。默认 1800。": "Total characters across all context passages per answer. Default 1800.",
   "向量嵌入来源": "Embedding source",
-  "local_onnx 用随包自带的本地模型（bge-small-zh-v1.5，开箱可用、不联网）；ollama 借本机 Ollama 算；api 用云端算。本机没有嵌入能力时会自动降级为纯词法检索，不会崩。":
-    "local_onnx uses the bundled model (bge-small-zh-v1.5, works out of the box, no network); ollama uses local Ollama; api uses the cloud. Without embeddings the app falls back to lexical search.",
+  "本地向量不可用时不会自动切到云端。选云端 API 后，索引时会发送资料正文，检索时会发送查询。纯离线和只用本地模式禁用云端向量。":
+    "Local embeddings never fall back to the cloud. Cloud API sends document text during indexing and queries during search. Offline and local-only modes block cloud embeddings.",
   "本地 ONNX": "Local ONNX",
   "本地 Ollama": "Local Ollama",
   "云端 API": "Cloud API",
@@ -2414,7 +2417,7 @@ const CFG_SCHEMA = [
     desc: "决定回答由谁生成。什么都不改也能正常用 —— 会自动降级成本地检索摘要，不会崩。",
     fields: [
       { key: "provider", label: "AI 模式", type: "select",
-        tip: "「自动」最省心：优先用本地 Ollama（免费、离线），不行再走云端 API，都没有就纯离线检索。",
+        tip: "自动模式优先使用本机 Ollama。配置密钥后可回退云端，发送问题、相关片段和近期对话。网页摘要只用本机 Ollama。",
         options: [["auto", "自动（推荐）"], ["ollama", "只用本地 Ollama"], ["api", "只用云端 API"], ["offline", "纯离线，不调用 AI"]] },
       { key: "ollama_host", label: "Ollama 服务地址", type: "text", placeholder: "http://127.0.0.1:11434",
         tip: "Ollama 装在本机就用默认值，别改。" },
@@ -2452,8 +2455,7 @@ const CFG_SCHEMA = [
     desc: "把问题变成向量做语义匹配。这一组程序会自己适配，基本不用碰。",
     fields: [
       { key: "embedding_source", label: "向量嵌入来源", type: "select",
-        tip: "local_onnx 用随包自带的本地模型（bge-small-zh-v1.5，开箱可用、不联网）；"
-             + "ollama 借本机 Ollama 算；api 用云端算。本机没有嵌入能力时会自动降级为纯词法检索，不会崩。",
+        tip: "本地向量不可用时不会自动切到云端。选云端 API 后，索引时会发送资料正文，检索时会发送查询。纯离线和只用本地模式禁用云端向量。",
         options: [["local_onnx", "本地 ONNX"], ["ollama", "本地 Ollama"], ["api", "云端 API"]] },
       { key: "embedding_model_name", label: "嵌入模型名", type: "ollama-model",
         tip: "用 Ollama 做嵌入时从下拉里选——下拉只列出**能嵌入**的模型（如 bge-m3、nomic-embed-text），" +
@@ -2880,7 +2882,11 @@ async function testAI(target) {
   out.textContent = target === "ollama"
     ? t("正在调用本地 Ollama（首次要加载模型，可能等几秒）…")
     : t("正在调用云端 API…");
-  await saveConfig(true);   // 测的是你刚改的值，先落盘
+  if (!(await saveConfig(true))) {
+    out.className = "test-out bad";
+    out.textContent = t("设置未保存，已取消测试。");
+    return;
+  }
   const r = await api("/api/ai/test", { method: "POST", body: JSON.stringify({ target }) });
   const d = r.data || {};
   out.className = "test-out " + (d.ok ? "ok" : "bad");
@@ -2894,8 +2900,13 @@ async function saveConfig(silent) {
     data[sec] = data[sec] || {};
     data[sec][i.dataset.key] = i.value;
   });
-  const r = await api("/api/config", { method: "POST", body: JSON.stringify({ data }) });
-  if (r.code !== 200) { if (!silent) toast("⚠ " + r.message); return false; }
+  try {
+    const r = await api("/api/config", { method: "POST", body: JSON.stringify({ data }) });
+    if (r.code !== 200) throw new Error(r.message);
+  } catch (e) {
+    toast("⚠ " + e.message, 10000);
+    return false;
+  }
 
   // ⚠ 必须在覆盖 CFG_ORIGINAL 之前比对，否则永远检测不到变化
   const embKeys = ["embedding_source", "embedding_model_name", "embedding_dim"];
@@ -3195,15 +3206,22 @@ if ($("#btnDdMigrate")) $("#btnDdMigrate").onclick = ddMigrate;
 if ($("#btnDdExport")) $("#btnDdExport").onclick = ddExport;
 
 $("#btnShutdown").onclick = async () => {
-  if (!confirm(t("将执行 WAL 检查点并释放数据库锁，确保 U 盘可直接拔出。\n\n确定要安全退出吗？"))) return;
+  if (!confirm(t("退出前会等待正在进行的写入。使用移动设备时，请再通过 Windows 安全弹出。\n\n确定退出吗？"))) return;
+  const btn = $("#btnShutdown");
+  btn.disabled = true;
+  btn.textContent = t("正在等待写入完成，请勿拔盘。");
   try {
-    await api("/api/system/shutdown", { method: "POST", body: "{}" });
+    const r = await api("/api/system/shutdown", { method: "POST", body: "{}" });
+    if (r.code !== 200) throw new Error(r.message);
     document.body.innerHTML =
       '<div style="display:grid;place-items:center;height:100vh;font:15px/1.8 sans-serif;color:#0f172a;text-align:center">' +
-      "<div><h2 style='margin:0 0 8px'>" + esc(t("已完成安全退出")) + "</h2>" +
-      "<p style='color:#64748b'>" + esc(t("WAL 已刷回主库、临时文件已清理，现在可以安全拔出 U 盘。")) + "</p></div></div>";
-    setTimeout(() => window.close(), 1200);
-  } catch (e) { toast(t("退出请求失败：{0}", e.message)); }
+      "<div><h2 style='margin:0 0 8px'>" + esc(t("资料库已关闭")) + "</h2>" +
+      "<p style='color:#64748b'>" + esc(t("请等待程序退出，再使用 Windows 安全弹出设备。系统确认后才可拔盘。")) + "</p></div></div>";
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = t("未确认退出，请勿拔盘。");
+    toast(t("退出请求失败：{0}", e.message), 10000);
+  }
 };
 
 /* 语言切换：写入 localStorage 后整页 reload —— 不重渲染，避免丢掉对话/笔记状态 */

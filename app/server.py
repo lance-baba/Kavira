@@ -42,7 +42,9 @@ class Handler(BaseHTTPRequestHandler):
     server_version = USER_AGENT_TOKEN
     sys_version = ""
 
-    ctx: AppContext  # 由 Server 注入
+    @property
+    def ctx(self) -> AppContext:
+        return self.server.ctx
 
     # ------------------------------------------------------------------
     # 基础工具
@@ -330,14 +332,22 @@ class Handler(BaseHTTPRequestHandler):
         set_lang(self.headers.get("X-Kavira-Lang"))
         if not self._guard():
             return
+        if not self.server.begin_operation():
+            self._send_json({"code": 503, "message": t("正在退出，请勿拔盘")}, 503)
+            return
         try:
             self._route_get()
         except Exception as exc:  # noqa: BLE001
             self._fail(exc, "GET")
+        finally:
+            self.server.end_operation()
 
     def do_POST(self):  # noqa: N802
         set_lang(self.headers.get("X-Kavira-Lang"))
         if not self._guard():
+            return
+        if not self.server.begin_operation():
+            self._send_json({"code": 503, "message": t("正在退出，请勿拔盘")}, 503)
             return
         try:
             self._route_post()
@@ -345,6 +355,8 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(exc, "POST", status=400)
         except Exception as exc:  # noqa: BLE001
             self._fail(exc, "POST")
+        finally:
+            self.server.end_operation()
 
     def send_response(self, code, message=None):  # noqa: D102
         # 标记「已开始输出响应」，供 _fail 判断能否再补发 JSON 错误
@@ -477,7 +489,49 @@ class Server(ThreadingHTTPServer):
         # 未显式开启 LAN 时，Host 校验只接受回环地址（防 DNS rebinding）
         self.allow_lan = bool(allow_lan)
         self._shutdown_started = threading.Event()
-        Handler.ctx = ctx
+        self._gate = threading.Condition()
+        self._active = 0
+        self._closing = False
+
+    def begin_operation(self) -> bool:
+        with self._gate:
+            if self._closing:
+                return False
+            self._active += 1
+            return True
+
+    def end_operation(self) -> None:
+        with self._gate:
+            self._active -= 1
+            self._gate.notify_all()
+
+    def start_job(self, name, target, *args, **kwargs) -> threading.Thread:
+        # 登记在启动线程之前，避免退出请求错过还没开始执行的写任务。
+        if not self.begin_operation():
+            raise RuntimeError("正在退出，未启动新任务")
+
+        def run():
+            try:
+                target(*args, **kwargs)
+            finally:
+                self.end_operation()
+
+        try:
+            job = threading.Thread(target=run, name=name, daemon=True)
+            job.start()
+            return job
+        except Exception:
+            self.end_operation()
+            raise
+
+    def drain(self, *, from_request=False) -> bool:
+        with self._gate:
+            if self._closing and from_request:
+                return False
+            self._closing = True
+            # 请求本身计一次。其他请求及其派生的后台任务须全部结束。
+            self._gate.wait_for(lambda: self._active <= int(from_request))
+            return True
 
     def request_shutdown(self) -> None:
         if self._shutdown_started.is_set():
@@ -487,7 +541,7 @@ class Server(ThreadingHTTPServer):
         threading.Thread(target=self._graceful, name="graceful-shutdown", daemon=True).start()
 
     def _graceful(self) -> None:
-        time.sleep(0.1)
+        self.drain()
         try:
             if self.on_shutdown:
                 self.on_shutdown()

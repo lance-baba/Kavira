@@ -161,6 +161,10 @@ def index_parsed(
     conn = db.conn()
     vectors: list[list[float]] = []
     vec_error: str | None = None
+    if getattr(embedder, "source", None) == "api":
+        from . import collections
+        if collections.is_trashed(parsed.doc_id):
+            embedder = None
     if embedder is not None and parsed.children:
         try:
             # P0-4：向量也建在 retrieval_text（含章节路径）上 —— 章节语境对语义召回同样有用
@@ -324,7 +328,8 @@ def index_file(db: Database, abs_path: Path, embedder=None) -> dict:
 def _prefix_hash(p: Path, size: int = 4096) -> str:
     """前 4KB 快速哈希，作为 exFAT 等长编辑的第二指纹（与 sync.prefix_hash 同算法）。"""
     try:
-        data = Path(p).open("rb").read(size)
+        with Path(p).open("rb") as f:
+            data = f.read(size)
     except OSError:
         return ""
     try:

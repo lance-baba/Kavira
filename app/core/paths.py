@@ -78,6 +78,8 @@ def _detect_data_dir(base: Path) -> Path:
 
 
 DATA_DIR: Path = _detect_data_dir(BASE_DIR)
+# 即使路径不变，重新绑定也可能对应另一块盘。只用于进程内缓存失效。
+LIBRARY_GENERATION = 0
 NOTES_DIR: Path = DATA_DIR / "notes"
 SNAPSHOT_DIR: Path = DATA_DIR / "snapshots"
 # 原文件留存：导入的 PDF/Office 原件、剪藏的原始 HTML。
@@ -267,17 +269,17 @@ def rebind(new_library: Path) -> Path:
     ⚠ 只负责路径常量，**不做任何 IO、不建目录、不动数据库**；
       调用顺序必须是：搬数据 → 写 marker → rebind → ensure_dirs → 重开上下文。
     """
-    global DATA_DIR, NOTES_DIR, SNAPSHOT_DIR, ORIGINALS_DIR, ASSETS_DIR
+    global DATA_DIR, NOTES_DIR, SNAPSHOT_DIR, ORIGINALS_DIR, ASSETS_DIR, LIBRARY_GENERATION
     global METADATA_DIR, CACHE_DB, WAL_FILE, SHM_FILE, CHROME_PROFILE_DIR, LOG_FILE
     DATA_DIR = Path(new_library).resolve()
+    LIBRARY_GENERATION += 1
     NOTES_DIR = DATA_DIR / "notes"
     SNAPSHOT_DIR = DATA_DIR / "snapshots"
     ORIGINALS_DIR = DATA_DIR / "originals"
     ASSETS_DIR = DATA_DIR / "assets"
     METADATA_DIR = DATA_DIR / "metadata"
-    # 索引库：仍尊重启动期确定的降级位置 —— 迁移资料目录不该把「降级到本机缓存」
-    # 这个决定悄悄改回不可写的位置。
-    bind_index_db(INDEX_DB_OVERRIDE)
+    # 换库后由 boot 重新探测，绝不沿用上一个库的本机索引。
+    bind_index_db(None)
     CHROME_PROFILE_DIR = DATA_DIR / "temp_chrome_profile"
     LOG_FILE = DATA_DIR / "kavira.log"
     return DATA_DIR

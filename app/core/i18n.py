@@ -241,6 +241,13 @@ EN: dict[str, str] = {
     "{reason}（本机发现 {n} 个）": "{reason} ({n} found on this machine)",
     "尚未探测到本地 Ollama（后台探测中）":
         "Local Ollama not detected yet (probing in the background)",
+    "正在退出，请勿拔盘": "Shutting down. Keep the drive connected.",
+    "资料库已关闭，请等待进程退出后使用系统安全弹出":
+        "Library closed. Wait for the process to exit, then eject the drive through Windows.",
+    "未确认数据库写入完成，请勿拔盘。请关闭其他占用程序，重新打开资料库核对后再退出。":
+        "Database writes unconfirmed. Keep the drive connected. Close other programs, reopen the library and check your data.",
+    "设置未保存，已暂停云端请求。请检查磁盘空间和写入权限后重新保存，重启仍会使用原设置。":
+        "Settings not saved. Cloud requests paused. Check disk space and permissions and save again. Restarting restores prior settings.",
     "连接失败（HTTP {code}）": "Connection failed (HTTP {code})",
     "连不上 Ollama，请确认它已启动（命令行执行 ollama serve）":
         "Cannot reach Ollama; make sure it is running (run ollama serve in a terminal)",

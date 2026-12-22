@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import threading
 from typing import TYPE_CHECKING
 
 from ..core.i18n import render, t
@@ -60,25 +59,32 @@ def handle_get(h: "Handler", path: str) -> bool:
 def handle_post(h: "Handler", path: str) -> bool:
     if path == "/api/system/rebuild-index":
         h._read_json()
-        threading.Thread(
-            target=_rebuild_worker, args=(h,), name="rebuild-index", daemon=True
-        ).start()
+        h.server.start_job("rebuild-index", _rebuild_worker, h)
         h._send_json({"code": 202, "message": t("索引全量重建任务已在后台启动")})
         return True
 
     if path == "/api/system/rebuild-vectors":
         h._read_json()
-        threading.Thread(
-            target=_rebuild_worker, args=(h,), kwargs={"recreate_vec": True},
-            name="rebuild-vectors", daemon=True,
-        ).start()
+        h.server.start_job("rebuild-vectors", _rebuild_worker, h, recreate_vec=True)
         h._send_json({"code": 202, "message": t("向量索引重建任务已在后台启动")})
         return True
 
     if path == "/api/system/shutdown":
         h._read_json()
-        h._send_json({"code": 200, "message": t("正在安全退出，请稍候…")})
-        threading.Timer(0.3, h.server.request_shutdown).start()  # type: ignore[attr-defined]
+        if not h.server.drain(from_request=True):
+            h._send_json({"code": 409, "message": t("正在退出，请勿拔盘")}, 409)
+            return True
+        try:
+            report = h.ctx.shutdown()
+            if report["db"] and not report["db"].get("checkpoint"):
+                h._send_json({"code": 503, "message": t(
+                    "未确认数据库写入完成，请勿拔盘。请关闭其他占用程序，重新打开资料库核对后再退出。"
+                )}, 503)
+            else:
+                h._send_json({"code": 200, "message": t("资料库已关闭，请等待进程退出后使用系统安全弹出")})
+        finally:
+            # 客户端断开也要让服务和启动器收尾。
+            h.server.request_shutdown()
         return True
 
     return False

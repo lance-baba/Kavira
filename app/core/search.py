@@ -16,7 +16,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 
-from . import chunker
+from . import chunker, collections
 from . import config
 from .db import Database
 from .i18n import t
@@ -467,18 +467,27 @@ def _serialize_vector(vec: list[float]):
 
 
 # --------------------------------------------------------------------------
+def _visible_sql() -> tuple[str, tuple]:
+    """先限定可见文档，再做各路排序、截断和分词。单个参数避免超出变量数限制。"""
+    hidden = collections.trash_ids()
+    if not hidden:
+        return "", ()
+    return " AND doc_id NOT IN (SELECT value FROM json_each(?))", (json.dumps(list(hidden)),)
+
+
 def _fts_search(db: Database, query: str, limit: int) -> tuple[list[str], str]:
     terms = _fts_terms(query)
     if not terms:
         return [], "like"
     expr = _match_expr(terms)
+    visible, args = _visible_sql()
     try:
         rows = db.query(
-            """SELECT chunk_id FROM chunks_fts
-               WHERE chunks_fts MATCH ?
+            f"""SELECT chunk_id FROM chunks_fts
+               WHERE chunks_fts MATCH ?{visible}
                ORDER BY bm25(chunks_fts, 0.0, 0.0, 1.0)
                LIMIT ?""",
-            (expr, limit),
+            (expr, *args, limit),
         )
         ids = [r["chunk_id"] for r in rows]
         if ids:
@@ -490,8 +499,8 @@ def _fts_search(db: Database, query: str, limit: int) -> tuple[list[str], str]:
     longest = max(terms, key=len)
     try:
         rows = db.query(
-            "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?",
-            ('"' + longest.replace('"', '""') + '"', limit),
+            f"SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ?{visible} LIMIT ?",
+            ('"' + longest.replace('"', '""') + '"', *args, limit),
         )
         ids = [r["chunk_id"] for r in rows]
         if ids:
@@ -568,13 +577,14 @@ def _fts_ids(db: Database, terms: list[str], limit: int, conj: bool = True) -> l
         return []
     joiner = " AND " if conj else " OR "
     expr = joiner.join('"' + x.replace('"', '""') + '"' for x in fts_terms)
+    visible, args = _visible_sql()
     try:
         rows = db.query(
-            """SELECT chunk_id FROM chunks_fts
-               WHERE chunks_fts MATCH ?
+            f"""SELECT chunk_id FROM chunks_fts
+               WHERE chunks_fts MATCH ?{visible}
                ORDER BY bm25(chunks_fts, 0.0, 0.0, 1.0)
                LIMIT ?""",
-            (expr, limit),
+            (expr, *args, limit),
         )
         return [r["chunk_id"] for r in rows]
     except sqlite3.Error as exc:
@@ -606,10 +616,11 @@ def _like_search(db: Database, terms, limit: int = LIKE_LIMIT,
             else ", '' AS section_path")
     joiner = " AND " if conj else " OR "
     where = joiner.join([f"{col} LIKE '%' || ? || '%'"] * len(items))
+    visible, args = _visible_sql()
     try:
         rows = db.query(
-            f"SELECT {sel} FROM chunks WHERE {where} LIMIT ?",  # noqa: S608 - 占位符拼接，非用户输入
-            (*items, limit * 4),
+            f"SELECT {sel} FROM chunks WHERE ({where}){visible} LIMIT ?",  # noqa: S608 - 占位符拼接，非用户输入
+            (*items, *args, limit * 4),
         )
         scored = [
             (_lexical_relevance(r["content"], " ".join(items), items,
@@ -635,12 +646,15 @@ def _vec_search(db: Database, embedder, query: str, limit: int) -> list[tuple[st
     if len(qvec) != db.embedding_dim:
         log.warning("查询向量维度 %d 与库内 %d 不符，跳过向量召回", len(qvec), db.embedding_dim)
         return []
+    visible, args = _visible_sql()
+    # vec0 原生支持主键 IN 预筛选。直接使用 NOT IN 会在取 k 之后才过滤。
+    allowed = f" AND chunk_id IN (SELECT chunk_id FROM chunks WHERE 1{visible})" if visible else ""
     try:
         rows = db.query(
-            """SELECT chunk_id, distance FROM chunks_vec
-               WHERE embedding MATCH ? AND k = ?
+            f"""SELECT chunk_id, distance FROM chunks_vec
+               WHERE embedding MATCH ? AND k = ?{allowed}
                ORDER BY distance""",
-            (_serialize_vector(qvec), limit),
+            (_serialize_vector(qvec), limit, *args),
         )
         return [(r["chunk_id"], float(r["distance"])) for r in rows]
     except sqlite3.Error as exc:
@@ -792,10 +806,11 @@ def _term_exists(db: Database, term: str, cache: dict[str, bool] | None = None) 
     if cache is not None and term in cache:
         return cache[term]
     ok = False
+    visible, args = _visible_sql()
     try:
         row = db.query_one(
-            f"SELECT 1 AS x FROM chunks WHERE {_retr_col(db)} LIKE '%' || ? || '%' LIMIT 1",
-            (term,),
+            f"SELECT 1 AS x FROM chunks WHERE {_retr_col(db)} LIKE '%' || ? || '%'{visible} LIMIT 1",
+            (term, *args),
         )
         ok = row is not None
     except sqlite3.Error:
@@ -814,10 +829,11 @@ def expand_term_to_corpus(db: Database, term: str, samples: int = 3) -> str:
     """
     if not term or len(term) < 2 or not _CJK_RUN_RE.fullmatch(term):
         return term
+    visible, args = _visible_sql()
     try:
         rows = db.query(
-            f"SELECT {_retr_col(db)} AS t FROM chunks WHERE {_retr_col(db)} LIKE '%' || ? || '%' LIMIT ?",
-            (term, samples),
+            f"SELECT {_retr_col(db)} AS t FROM chunks WHERE {_retr_col(db)} LIKE '%' || ? || '%'{visible} LIMIT ?",
+            (term, *args, samples),
         )
     except sqlite3.Error:
         return term
@@ -901,13 +917,14 @@ def _col_of(db: Database) -> str:
 
 def _term_df(db: Database, term: str, col: str) -> int:
     key = id(db)
-    cache = _DF_CACHE.setdefault(key, {})
+    cache = {} if collections.trash_ids() else _DF_CACHE.setdefault(key, {})
     if term in cache:
         return cache[term]
+    visible, args = _visible_sql()
     try:
         row = db.query_one(
-            f"SELECT COUNT(DISTINCT chunk_id) AS c FROM chunks WHERE {col} LIKE '%' || ? || '%'",
-            (term,),
+            f"SELECT COUNT(DISTINCT chunk_id) AS c FROM chunks WHERE {col} LIKE '%' || ? || '%'{visible}",
+            (term, *args),
         )
         v = int(row["c"]) if row else 0
     except sqlite3.Error:
@@ -918,14 +935,16 @@ def _term_df(db: Database, term: str, col: str) -> int:
 
 def _total_chunks(db: Database) -> int:
     key = id(db)
-    if key in _N_CACHE:
+    if not collections.trash_ids() and key in _N_CACHE:
         return _N_CACHE[key]
+    visible, args = _visible_sql()
     try:
-        row = db.query_one("SELECT COUNT(*) AS c FROM chunks")
+        row = db.query_one(f"SELECT COUNT(*) AS c FROM chunks WHERE 1{visible}", args)
         v = int(row["c"]) if row else 1
     except sqlite3.Error:
         v = 1
-    _N_CACHE[key] = v
+    if not visible:
+        _N_CACHE[key] = v
     return v
 
 
@@ -1547,8 +1566,11 @@ def hybrid_search(
     doc_cache: dict[str, str] = {}
     accepted: list[tuple[str, dict]] = []
     rejected: list[dict] = []
+    hidden = collections.trash_ids()
     for cid, entry in fused.items():
         ci = info.get(cid) or {}
+        if ci.get("doc_id") in hidden:
+            continue
         sim = _sim_from_distance(entry.get("distance"))
         did = ci.get("doc_id") or ""
         if did and did not in doc_cache:

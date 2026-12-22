@@ -446,6 +446,9 @@ def _copy_to_staging(payload: Path, staging: Path) -> None:
     staging.mkdir(parents=True, exist_ok=True)
     shutil.copytree(payload / "app", staging / "app")
     shutil.copytree(payload / "python-runtime", staging / "runtime")
+    stop = payload / "stop-windows.bat"
+    if stop.is_file():  # 兼容旧安装介质
+        shutil.copy2(stop, staging / stop.name)
     # 应用图标（若随包提供）→ App 根，供桌面快捷方式引用其 IconLocation
     ico = payload / "Kavira.ico"
     if ico.is_file():

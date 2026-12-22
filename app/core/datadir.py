@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -381,27 +383,52 @@ def _config_without_secrets() -> str:
     from . import redact as redact_mod
 
     src = paths.CONFIG_FILE
-    if not src.is_file():
-        return ""
     try:
-        text = src.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = src.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return ""
     try:
         import configparser
         import io
 
-        cp = configparser.ConfigParser()
+        cp = configparser.ConfigParser(interpolation=None)
         cp.read_string(text)
-        for sec in cp.sections():
+        for sec in [cp.default_section, *cp.sections()]:
             for key in list(cp[sec]):
                 if redact_mod.is_secret_key(key):
                     cp[sec][key] = ""
         buf = io.StringIO()
         cp.write(buf)
         return buf.getvalue()
-    except Exception:  # noqa: BLE001 - 解析失败就退回「不带配置」，绝不带着明文出去
-        return "[AI]\napi_key = \n"
+    except configparser.Error:
+        # 解析异常包含原始配置行，不能直接显示给用户。
+        raise ValueError("无法安全读取配置，请检查配置文件后重试") from None
+
+
+def _backup_inventory(src: Path) -> dict[str, tuple[int, int, int]]:
+    """独立于 UI 的估算缓存。不可读目录、外部链接或异常条目必须阻断导出。"""
+    inventory = {}
+
+    def visit(path: Path) -> None:
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(f"无法确认链接内容：{path.relative_to(src)}")
+        if stat.S_ISDIR(st.st_mode):
+            for entry in path.iterdir():
+                visit(entry)
+        elif stat.S_ISREG(st.st_mode):
+            inventory[path.relative_to(src).as_posix()] = (st.st_size, st.st_mtime_ns, st.st_ino)
+        else:
+            raise OSError(f"不支持的文件：{path.relative_to(src)}")
+
+    for member in (*EXPORT_MEMBERS, EXPORT_MANIFEST_NAME):
+        entry = src / member
+        try:
+            entry.lstat()
+        except FileNotFoundError:
+            continue  # 旧库可以没有这些目录或格式清单
+        visit(entry)
+    return inventory
 
 
 def export_package(dest_dir: str | Path | None = None) -> dict:
@@ -426,7 +453,6 @@ def export_package(dest_dir: str | Path | None = None) -> dict:
         return {"ok": False, "message": t("当前没有可用的资料目录")}
 
     stamp = time.strftime("%Y%m%d-%H%M")
-    name = f"{EXPORT_PREFIX}{stamp}.zip"
     # 显式 dest_dir 只在测试/内部调用时使用；生产路径一律走项目内临时区。
     out_dir = Path(dest_dir) if dest_dir else (paths.BASE_DIR / "temp")
     try:
@@ -434,54 +460,47 @@ def export_package(dest_dir: str | Path | None = None) -> dict:
     except OSError as exc:
         return {"ok": False, "message": t("无法创建临时目录（可能只读）：{exc}", exc=exc)}
     _sweep_stale_exports(out_dir)
-    target = out_dir / name
-
-    info = library_info()
-    files = 0
-    total = 0
+    target = None
     try:
+        info = library_info()
+        inventory = _backup_inventory(src)
+        cfg = _config_without_secrets()
+        files = len(inventory)
+        total = sum(meta[0] for meta in inventory.values())
+        # 同一分钟多个下载不能互相覆盖，也不能在另一个请求发送时删掉它。
+        with tempfile.NamedTemporaryFile(dir=out_dir, prefix=f"{EXPORT_PREFIX}{stamp}-",
+                                         suffix=".zip", delete=False) as tmp:
+            target = Path(tmp.name)
         with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED,
                              compresslevel=6) as zf:
-            for member in EXPORT_MEMBERS:
-                root = src / member
-                if not root.is_dir():
-                    continue
-                for dirpath, _dirs, filenames in os.walk(root):
-                    for fn in filenames:
-                        full = Path(dirpath) / fn
-                        try:
-                            rel = full.relative_to(src).as_posix()
-                            zf.write(full, rel)
-                            total += full.stat().st_size
-                            files += 1
-                        except OSError:
-                            continue
-            cfg = _config_without_secrets()
+            for rel in inventory:
+                zf.write(src / rel, rel)
             if cfg:
-                # ⚠ 配置属于 App 层，放进包里时**不**套任何子目录，
-                #    方便用户一眼看到、也方便手动替换。
                 zf.writestr(EXPORT_CONFIG_NAME, cfg)
-
-            manifest = src / EXPORT_MANIFEST_NAME
-            if manifest.is_file():
-                try:
-                    zf.write(manifest, EXPORT_MANIFEST_NAME)
-                    total += manifest.stat().st_size
-                    files += 1
-                except OSError:
-                    pass
-
             zf.writestr(EXPORT_README_NAME, _readme_text(info))
-    except OSError as exc:
+        with zipfile.ZipFile(target) as zf:
+            if any(zf.getinfo(rel).file_size != meta[0] for rel, meta in inventory.items()):
+                raise OSError("备份文件大小不一致")
+            if zf.testzip() is not None:
+                raise OSError("备份压缩包校验失败")
+        if inventory != _backup_inventory(src) or cfg != _config_without_secrets():
+            raise OSError("打包过程中资料发生变化，请暂停编辑后重试")
+        packed_bytes = target.stat().st_size
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+        if target is not None:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                log.warning("未能清理未完成的备份临时文件")
         return {"ok": False, "message": t("打包失败：{exc}", exc=exc)}
 
     return {
         "ok": True,
         "path": str(target),
-        "name": name,
+        "name": target.name,
         "files": files,
         "bytes": total,
-        "packed_bytes": target.stat().st_size if target.is_file() else 0,
+        "packed_bytes": packed_bytes,
     }
 
 

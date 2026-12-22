@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 # Windows 共享冲突重试：目标可能正被编辑器 / 杀软占用
@@ -63,12 +64,24 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _replace_with_retry(tmp: Path, target: Path) -> None:
+def _replace_with_retry(tmp: Path, target: Path, *, create: bool = False) -> None:
     """``os.replace`` + Windows 共享冲突退避重试。"""
     last: OSError | None = None
     for attempt in range(_REPLACE_ATTEMPTS):
         try:
-            os.replace(tmp, target)
+            if not create:
+                os.replace(tmp, target)
+            elif os.name == "nt":
+                # Windows 的 rename 不覆盖既有文件，包含 exFAT。
+                os.rename(tmp, target)
+            else:
+                # POSIX rename 会覆盖。链接只发布已完整写入的临时文件。
+                os.link(tmp, target)
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass  # 新文件已完整发布，不能再重试发布
+
             return
         except PermissionError as exc:      # Windows：目标被占用
             last = exc
@@ -77,7 +90,8 @@ def _replace_with_retry(tmp: Path, target: Path) -> None:
         raise last
 
 
-def atomic_write_bytes(path: str | Path, data: bytes, *, fsync: bool = True) -> Path:
+def atomic_write_bytes(path: str | Path, data: bytes, *, fsync: bool = True,
+                       create: bool = False) -> Path:
     """原子写入字节，返回目标路径。
 
     流程：同目录临时文件 → 完整写入 → flush → fsync → ``os.replace``。
@@ -98,7 +112,10 @@ def atomic_write_bytes(path: str | Path, data: bytes, *, fsync: bool = True) -> 
             fh.flush()
             if fsync:
                 os.fsync(fh.fileno())
-        _replace_with_retry(tmp, target)
+        if create:
+            _replace_with_retry(tmp, target, create=True)
+        else:
+            _replace_with_retry(tmp, target)
         if fsync:
             _fsync_dir(target.parent)
         return target
@@ -119,6 +136,7 @@ def atomic_write_text(
     errors: str = "strict",
     newline: str | None = None,
     fsync: bool = True,
+    create: bool = False,
 ) -> Path:
     """原子写入文本。
 
@@ -131,4 +149,19 @@ def atomic_write_text(
     """
     if newline is None:
         text = text.replace("\n", os.linesep)
-    return atomic_write_bytes(path, text.encode(encoding, errors), fsync=fsync)
+    return atomic_write_bytes(path, text.encode(encoding, errors), fsync=fsync, create=create)
+
+
+def save_new(path: Path, data: str | bytes) -> Path:
+    """新建文件时只有文件系统可以裁决重名，冲突时另取文件名。"""
+    candidate = path
+    for _ in range(16):
+        try:
+            if isinstance(data, str):
+                return atomic_write_text(candidate, data, create=True)
+            return atomic_write_bytes(candidate, data, create=True)
+        except FileExistsError:
+            if not candidate.parent.is_dir():
+                raise
+            candidate = path.with_name(f"{path.stem}-{uuid.uuid4().hex[:12]}{path.suffix}")
+    raise FileExistsError(f"无法分配可用的文件名：{path.name}")

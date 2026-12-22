@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import configparser
+import copy
 import io
 import threading
 from pathlib import Path
@@ -52,7 +53,7 @@ ollama_autostart = 1
 ollama_chat_model =
 
 # --- 向量模型配置 ---
-# local_onnx(内置微型 bge-small-zh) / ollama(通过 ollama 计算) / api(通过 API 计算)
+# local_onnx(随包模型) / ollama(本机) / api(索引正文和查询会发送给配置的服务商)
 embedding_source = local_onnx
 embedding_dim = 512
 embedding_model_name = bge-small-zh-q4
@@ -139,6 +140,16 @@ _parser: configparser.ConfigParser | None = None
 _path: Path = paths.CONFIG_FILE
 
 
+_cloud_suspended = False
+
+
+def cloud_allowed(cfg_get=None) -> bool:
+    """关闭云端或写入失败后，已排队的任务也要在发请求前重查。"""
+    with _lock:
+        mode = (cfg_get or get)("AI", "provider", "auto")
+        return not _cloud_suspended and str(mode).strip().lower() in ("auto", "api")
+
+
 def _new_parser() -> configparser.ConfigParser:
     p = configparser.ConfigParser(interpolation=None)
     # 保留 key 大小写（api_key / API_KEY 语义一致，但避免意外归一化）
@@ -148,9 +159,11 @@ def _new_parser() -> configparser.ConfigParser:
 
 def load(path: Path | None = None, force: bool = False) -> configparser.ConfigParser:
     """加载（并在缺失时生成）配置文件。"""
-    global _parser, _path
+    global _parser, _path, _cloud_suspended
     with _lock:
         if path is not None:
+            if path != _path:
+                _cloud_suspended = False
             _path = path
             _parser = None
         if _parser is not None and not force:
@@ -248,9 +261,9 @@ def defaults() -> dict[str, dict[str, str]]:
 
 def update(values: dict[str, dict[str, Any]], persist: bool = True) -> dict[str, dict[str, str]]:
     """批量更新配置；persist=True 时回写 config.ini。"""
-    global _parser
+    global _parser, _cloud_suspended
     with _lock:
-        p = load()
+        p = copy.deepcopy(load())
         for section, items in (values or {}).items():
             if not p.has_section(section):
                 p.add_section(section)
@@ -269,8 +282,12 @@ def update(values: dict[str, dict[str, Any]], persist: bool = True) -> dict[str,
                 buf = io.StringIO()
                 p.write(buf)
                 atomic_io.atomic_write_text(_path, buf.getvalue())
-            except OSError as exc:
-                log.error("配置回写失败: %s", exc)
+            except OSError:
+                _cloud_suspended = True
+                log.error("配置未保存，本次运行已暂停云端请求")
+                raise
+            _cloud_suspended = False
+        _parser = p
         return {s: dict(p.items(s)) for s in p.sections()}
 
 

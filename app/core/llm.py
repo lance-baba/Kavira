@@ -306,7 +306,7 @@ class Gateway:
 
     @property
     def api_key(self) -> str:
-        return config.get_str("AI", "api_key", "")
+        return config.get_str("AI", "api_key", "") if config.cloud_allowed() else ""
 
     @property
     def api_model(self) -> str:
@@ -620,7 +620,11 @@ class Gateway:
         parts: list[str] = ["【资料片段】"]
         if result.parents:
             used = 0
+            from . import collections
+            hidden = collections.trash_ids()
             for i, p in enumerate(result.parents, start=1):
+                if p.get("doc_id") in hidden:
+                    continue
                 # A4：片段标号用 [i] —— 与回答要求的引用格式一致，模型会照着写 [1]；
                 # 旧版写 [^1] 会被模型原样模仿，前端就得兼容 ^ 变体。
                 head = f"[{i}] 来源：{p['title']}（{p['path']}）\n"
@@ -680,6 +684,12 @@ class Gateway:
         except Exception as exc:  # noqa: BLE001
             log.error("检索失败: %s", exc)
             result = search_mod.SearchResult(query=query, route="like")
+
+        from . import collections
+        hidden = collections.trash_ids()
+        if hidden:
+            result.parents = [p for p in result.parents if p.get("doc_id") not in hidden]
+            result.references = [r for r in result.references if r.doc_id not in hidden]
 
         # ---- 选择性归因守卫（只覆盖 causal / event / responsibility）----
         # PASS_THROUGH 时 rq.route != ROUTE_GUARD → 下面完全不介入，**字节级保持原行为**；
@@ -913,7 +923,11 @@ class Gateway:
             "temperature": 0.3,
         }
         url = net_util.join_url(self.api_base, "/chat/completions")
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+        key = self.api_key
+        if not key:
+            yield {"type": "error", "message": "云端请求已停用，请重新提问"}
+            return
+        headers = {"Authorization": f"Bearer {key}"}
         try:
             for line in net_util.http_post_stream(
                 url, payload, headers=headers,
@@ -1006,55 +1020,29 @@ class Gateway:
 
     # ------------------------------------------------------------------
     def complete(self, prompt: str, max_tokens: int = 200) -> str:
-        """直接补全（**不做检索**、不带知识库上下文）。
-
-        供入库摘要这类轻量增强使用。走与问答相同的降级链：本地 Ollama 优先、
-        云端 API 次之，都不可用就返回空串 —— 调用方必须把空串当作
-        「本次没做增强」而不是错误（入库绝不能因为模型不可用而失败）。
-        """
-        if not prompt:
+        """入库增强只使用本机 Ollama。没有可用本地模型时跳过摘要。"""
+        host = self.ollama_host
+        if (not prompt or not net_util.is_local_host(host)
+                or config.get_str("AI", "provider", "auto").lower() not in ("auto", "ollama")):
             return ""
         try:
-            provider, _notes = self.resolve_provider()
-        except Exception:  # noqa: BLE001
-            return ""
-        # ⚠ 只有 ollama / api 才真的能补全。offline / error 必须提前返回 ——
-        # 否则会带着空 api_key 去撞云端接口（白等一次网络超时）。
-        if provider not in ("ollama", "api"):
-            return ""
-
-        messages = [{"role": "user", "content": prompt}]
-        try:
-            if provider == "ollama":
-                payload = {
-                    "model": self.ollama_model,
-                    "messages": messages,
-                    "stream": False,
-                    "options": {"num_predict": max_tokens, "temperature": 0.2},
-                }
-                status, body = net_util.http_post_json(
-                    net_util.join_url(self.ollama_host, "/api/chat"), payload,
-                    timeout=60.0, with_proxy=False,
-                )
-                if status != 200 or not isinstance(body, dict):
-                    return ""
-                return ((body.get("message") or {}).get("content") or "").strip()
-
+            provider, _ = self.resolve_provider()
+            if provider != "ollama":
+                return ""
             payload = {
-                "model": self.api_model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": 0.2,
+                "model": self.ollama_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "options": {"num_predict": max_tokens, "temperature": 0.2},
             }
             status, body = net_util.http_post_json(
-                net_util.join_url(self.api_base, "/chat/completions"), payload,
-                headers={"Authorization": f"Bearer {self.api_key}"}, timeout=60.0,
+                net_util.join_url(host, "/api/chat"), payload,
+                timeout=60.0, with_proxy=False,
             )
             if status != 200 or not isinstance(body, dict):
                 return ""
-            choice = (body.get("choices") or [{}])[0]
-            return ((choice.get("message") or {}).get("content") or "").strip()
-        except Exception:  # noqa: BLE001 - 补全失败一律静默降级
+            return ((body.get("message") or {}).get("content") or "").strip()
+        except Exception:  # noqa: BLE001 - 摘要失败不影响保存原文
             return ""
 
     def chat_once(self, query: str, history: list[dict] | None = None) -> dict:

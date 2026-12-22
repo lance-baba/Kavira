@@ -132,22 +132,25 @@ def submit(db, abs_path, embedder=None) -> bool:
         if key in _INFLIGHT:
             log.debug("后台索引已在队列中，忽略重复提交: %s", key)
             return True
+        _ensure_worker_locked()
         _INFLIGHT.add(key)
         _QUEUE.put((db, p, embedder))
-        _ensure_worker_locked()
     return True
 
 
-def stop() -> None:
-    """请求 worker 停止（安全退出时调用）。
+def start() -> None:
+    """迁移或重开后，允许新库提交任务。"""
+    global _STOPPING
+    with _GUARD:
+        _STOPPING = False
 
-    只置位、不 join：daemon 线程不能拖住进程退出。**尚未开始**的任务会被丢弃 ——
-    文件已经在磁盘上，下次启动 ``NoteSyncer`` 扫目录会补上（索引是可重建的衍生物）。
-    """
+
+def stop() -> None:
+    """拒收新任务，跳过排队任务，等正在写入的任务真正结束。"""
     global _STOPPING
     with _GUARD:
         _STOPPING = True
-        _INFLIGHT.clear()
+    _QUEUE.join()
 
 
 def _ensure_worker_locked() -> None:

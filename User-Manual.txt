@@ -89,8 +89,8 @@ To exit (important):
     the program folder.
 
 Note: closing the browser tab does NOT stop the background service.
-On portable storage, always exit this way before unplugging the drive,
-otherwise data being written may be left incomplete.
+Wait for the program to exit, then eject the drive through Windows.
+Keep it connected until Windows confirms that it is safe to remove.
 
 If there is no desktop shortcut, open the program folder (default
 location below) and double-click "Start-Windows.bat":
@@ -347,9 +347,11 @@ A: As much as the disk holds. Index size depends mainly on the number of
    of notes, search stays quick.
 
 Q: Is my material uploaded anywhere?
-A: Local search and on-device models run entirely on your own computer.
-   Only after you actively configure a cloud AI will the content needed
-   for an answer be sent to the AI provider you selected.
+A: Web summaries use local Ollama only. Cloud chat can send questions,
+   passages and recent chat, including in Auto mode with a saved key.
+   Cloud embeddings send text during indexing and queries during search.
+   Offline and local-only modes disable cloud embeddings. If saving
+   fails, the previous settings will apply after restart.
 
 Q: Can I put the library on another drive or in a sync folder?
 A: Yes -- use Settings -> "Library Folder" to relocate it anywhere.

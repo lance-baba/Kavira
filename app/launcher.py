@@ -74,7 +74,7 @@ def _write_pid(port: int = 0) -> None:
     """写 PID 文件（两行：PID / 端口），供「stop-windows.bat」精确停止服务。
 
     记录端口是为了让停止脚本能**先走 /api/system/shutdown 优雅退出**（触发 WAL
-    检查点），失败再退回 taskkill。无控制台运行时没有窗口可关，这是主要的停止入口。
+    检查点），超时则提示用户检查占用。无控制台运行时没有窗口可关，这是主要的停止入口。
     """
     try:
         _PID_FILE.write_text(f"{os.getpid()}\n{int(port or 0)}\n", encoding="ascii")
@@ -271,11 +271,14 @@ def main(argv: list[str] | None = None) -> int:
             shutdown_done.set()
         t0 = time.time()
         try:
-            ctx.shutdown()
+            server.drain()
+            report = ctx.shutdown()
+            if report["db"] and not report["db"].get("checkpoint"):
+                log.error("未确认数据库检查点，请勿拔盘")
         except Exception as exc:  # noqa: BLE001
             log.error("安全退出异常: %s", exc)
         _clear_pid()
-        log.info("安全退出完成，用时 %.0fms", (time.time() - t0) * 1000)
+        log.info("退出流程结束，用时 %.0fms", (time.time() - t0) * 1000)
         # ⚠ 必须唤醒主循环。
         # 此前这里只关了库和 HTTP server，**从不设置 SHUTDOWN_EVENT**，
         # 于是主线程永远停在 `while not SHUTDOWN_EVENT.is_set()` 上 ——
@@ -339,8 +342,12 @@ def main(argv: list[str] | None = None) -> int:
             ctx.boot_error = str(exc)
             log.error("初始化失败: %s", exc)
 
-    boot_thread = threading.Thread(target=_boot, name="boot", daemon=True)
-    boot_thread.start()
+    try:
+        boot_thread = server.start_job("boot", _boot)
+    except RuntimeError:
+        if not shutdown_done.is_set():
+            on_exit()
+        return 1
     boot_thread.join(timeout=60)
     _print_banner(ctx.boot_report)
 

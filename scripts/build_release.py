@@ -109,6 +109,7 @@ def _stage_payload(dist_root: Path) -> bool:
     if not (REPO / "app").is_dir():
         _fail_build(f"仓库 app/ 不存在，无法构建 payload：{REPO / 'app'}")
     _copytree_prune(REPO / "app", payload / "app")
+    shutil.copy2(REPO / "stop-windows.bat", payload / "stop-windows.bat")
 
     # 应用图标（客户版观感）：payload 根供安装器用；dist 根供「解压后文件夹」显示
     ico_src = REPO / "resources" / "kavira.ico"
