@@ -68,6 +68,59 @@ def _drain_job(kernel, job):
     raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _job_members(kernel, job):
+    """Capture wait-only references to this job before terminating it (Windows x64)."""
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    # JobObjectBasicProcessIdList: two DWORDs followed by ULONG_PTR process IDs.
+    capacity = 16
+    while True:
+        buf = ctypes.create_string_buffer(8 + 8 * capacity)
+        if kernel.QueryInformationJobObject(job, 3, buf, len(buf), None):
+            break
+        if ctypes.get_last_error() != 234 or capacity >= 4096:  # ERROR_MORE_DATA
+            raise ctypes.WinError(ctypes.get_last_error())
+        capacity *= 2
+    count = struct.unpack_from("I", buf, 4)[0]
+    for pid in struct.unpack_from(f"{count}Q", buf, 8):
+        raw = kernel.OpenProcess(0x00101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        if not raw:
+            if ctypes.get_last_error() == 87:  # exited between snapshot and open
+                continue
+            raise ctypes.WinError(ctypes.get_last_error())
+        handle = ctypes.c_void_p(raw)
+        member = ctypes.c_int()
+        if not kernel.IsProcessInJob(handle, job, ctypes.byref(member)):
+            code = ctypes.get_last_error()
+            kernel.CloseHandle(handle)
+            raise ctypes.WinError(code)
+        if member.value:
+            yield handle
+        else:
+            kernel.CloseHandle(handle)  # never wait on a reused PID outside our job
+
+
+def _stop_job(kernel, job):
+    # The active count and exit code can update before the final process is
+    # signaled. Keep handles alive until the OS has reclaimed the model mappings.
+    handles = []
+    deadline = time.monotonic() + 10
+    try:
+        try:
+            handles.extend(_job_members(kernel, job))
+        finally:
+            _drain_job(kernel, job)
+        for handle in handles:
+            timeout = max(0, int(1000 * (deadline - time.monotonic())))
+            result = kernel.WaitForSingleObject(handle, timeout)
+            if result == 258:
+                raise TimeoutError("private worker still exiting")
+            if result != 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        for handle in handles:
+            kernel.CloseHandle(handle)
+
+
 @contextlib.contextmanager
 def _service(root, profile, port):
     # Windows x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, LimitFlags at offset 16.
@@ -96,7 +149,7 @@ def _service(root, profile, port):
     finally:
         try:
             if assigned:
-                _drain_job(kernel, job)
+                _stop_job(kernel, job)
         finally:
             kernel.CloseHandle(job)
         if proc is not None:

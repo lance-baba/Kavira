@@ -1274,6 +1274,11 @@ class Gateway:
             "think": False,
             "options": {"num_predict": MAX_TOKENS, "temperature": 0.3},
         }
+        # Reproducible knowledge-base answers on the pinned private runner.
+        # User-managed models retain their native sampler defaults.
+        if self.using_builtin:
+            payload["options"].update(seed=42, top_k=20, top_p=.95,
+                                      presence_penalty=0.0, repeat_penalty=1.0)
         url = net_util.join_url(self.ollama_host, "/api/chat")
         try:
             for line in net_util.http_post_stream(
