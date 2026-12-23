@@ -52,6 +52,22 @@ def environment(root, profile, port):
     return env
 
 
+def _drain_job(kernel, job):
+    """Wait for all private children, not just the Ollama CLI, before removing their profile."""
+    if not kernel.TerminateJobObject(job, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, ActiveProcesses at byte 40.
+    info = ctypes.create_string_buffer(48)
+    end = time.monotonic() + 10
+    while kernel.QueryInformationJobObject(job, 1, info, len(info), None):
+        if struct.unpack_from("I", info, 40)[0] == 0:
+            return
+        if time.monotonic() > end:
+            raise TimeoutError("private job did not drain")
+        time.sleep(.05)
+    raise ctypes.WinError(ctypes.get_last_error())
+
+
 @contextlib.contextmanager
 def _service(root, profile, port):
     # Windows x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, LimitFlags at offset 16.
@@ -78,7 +94,11 @@ def _service(root, profile, port):
         assigned = True
         yield proc
     finally:
-        kernel.CloseHandle(job)
+        try:
+            if assigned:
+                _drain_job(kernel, job)
+        finally:
+            kernel.CloseHandle(job)
         if proc is not None:
             if not assigned and proc.poll() is None:
                 proc.terminate()

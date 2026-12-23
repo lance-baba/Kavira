@@ -196,6 +196,18 @@ def _caps_of(selected: str, meta: list[dict]) -> list[str]:
     return []
 
 
+_DOCUMENT_DATE = re.compile(
+    r"(?<!\d)(?:\d{4}年)?(?:0?[1-9]|1[0-2])月(?:0?[1-9]|[12]\d|3[01])日"
+    r"(?=(?:的)?(?:初稿|草稿|发布|印发|生效|修订|通知|公告))"
+)
+
+
+def _event_dates(body: str) -> str:
+    if not re.search(r"(?:周|星期|礼拜)[一二三四五六日天]", body):
+        return body
+    return _DOCUMENT_DATE.sub("〔文件日期略〕", body)
+
+
 def _query_window(text: str, query: str, limit: int) -> str:
     """在 limit 字符内**优先给出与查询最相关的片段**，而不是无脑从头截。
 
@@ -775,6 +787,13 @@ class Gateway:
     @staticmethod
     def build_prompt(query: str, result: search_mod.SearchResult, history: list[dict] | None) -> str:
         passages = list(Gateway._passages(query, result))
+        # When a schedule and its revision are in the same passage, file dates
+        # are not event dates. Omit only explicit metadata dates in the prompt.
+        # Keep the source, citations, and direct questions about revisions intact.
+        schedule = (re.search(r"周几|星期几|礼拜几|哪天|什么时候|何时", query)
+                    and not re.search(r"初稿|草稿|发布|印发|通知|生效|修订|公告|日期|月|号", query))
+        if schedule:
+            passages = [(p, head, _event_dates(body)) for p, head, body in passages]
         parts = ["【资料片段】"]
         parts.extend(head + body for _, head, body in passages)
         if len(parts) == 1:
@@ -823,6 +842,8 @@ class Gateway:
             object_query = False
         parts.append("【当前问题】")
         parts.append(query)
+        if schedule and re.search(r"周几|星期几|礼拜几", query):
+            parts.append("只回答所问的星期几和对应的出处。区分原安排和现安排，不补充年月日。")
         if object_query:
             parts.append("这是按编号查物品名称的摘录任务。原文若有唯一对应关系，只输出物品名称"
                          "（保留原文修饰词）和引用角标，不复述编号，不追加解释。否则说明资料不足。")

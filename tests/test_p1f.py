@@ -183,3 +183,36 @@ class OfflineTests(unittest.TestCase):
             result.parents = [dict(title="修理单", path="a.md", content="紫色耳机的维修单号是 NP-503。")]
             prompt = self.gw.build_prompt(query, result, [])
             self.assertEqual("只输出物品名称" in prompt.split(query)[-1], expected, query)
+
+    def test_notice_date_not_used_as_event_date(self):
+        body = "6月1日初稿。讨论暂定在周二。已被6月3日通知替代。6月3日生效。讨论改在6月7日周五。"
+        for query, show_notice_dates in [
+            ("讨论改期前后是星期几？", False), ("讨论现在什么时候开？", False),
+            ("通知何时生效？", True), ("初稿是什么日期？", True),
+            ("6月3日的通知说讨论在周几？", True),
+        ]:
+            result = search.SearchResult(query=query, route="like")
+            result.parents = [dict(title="讨论日程", path="schedule.md", content=body)]
+            prompt = self.gw.build_prompt(query, result, [])
+            for date in ("6月1日","6月3日"):
+                self.assertEqual(date in prompt, show_notice_dates, query)
+            self.assertIn("6月7日周五",prompt)
+            self.assertIn("周二",prompt)
+            self.assertEqual(result.parents[0]["content"], body)
+
+    def test_shutdown_waits_for_whole_private_job(self):
+        import struct
+        from app.core import bundled_ai as ba
+        from unittest.mock import Mock
+        api = Mock()
+        counts = iter((2, 1, 0))
+
+        def read(job, kind, buf, size, result):
+            self.assertEqual((job,kind,size), (117,1,48))
+            struct.pack_into("I",buf,40,next(counts))
+            return 1
+
+        api.QueryInformationJobObject.side_effect = read
+        ba._drain_job(api,117)
+        api.TerminateJobObject.assert_called_once_with(117,0)
+        self.assertEqual(api.QueryInformationJobObject.call_count,3)
