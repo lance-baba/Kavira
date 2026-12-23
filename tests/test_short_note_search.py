@@ -179,6 +179,31 @@ class ShortNoteTests(unittest.TestCase):
         both = self.gw.retrieve("车间和冷库的 TP-26 归谁？")
         self.assertEqual({v.doc_id for v in both.references}, {target["doc_id"], other["doc_id"]})
 
+    def test_deleted_project_cannot_be_replaced_by_another_using_the_same_code(self):
+        self.knn.return_value = []
+        self.add("other", "记录", "白鹭项目测点 RP-55 温度为八度。")
+        correct = self.add("target", "记录", "云杉项目测点 RP-55 温度为十一度。")
+        q = "云杉 RP-55 温度多少？"
+        self.assertEqual([r.doc_id for r in self.gw.retrieve(q).references], [correct["doc_id"]])
+        collections.trash_doc(correct["doc_id"])
+        with patch.object(self.gw, "resolve_provider", return_value=("api", [])), \
+                patch.object(self.gw, "_stream_api", return_value=[]) as cloud:
+            for question in (q, "请问云杉项目的 RP-55 温度多少？"):
+                reply = self.gw.chat_once(question)
+                self.assertFalse(reply["references"])
+                self.assertIn("资料不足", reply["answer"])
+            cloud.assert_not_called()
+        collections.restore_doc(correct["doc_id"])
+        self.assertEqual(self.gw.retrieve(q).references[0].doc_id, correct["doc_id"])
+
+    def test_generic_identifier_queries_do_not_require_a_project(self):
+        self.knn.return_value = []
+        target = self.add("target", "记录", "白鹭项目测点 RP-55 温度为八度。")
+        for prefix in ["", "请问", "测点", "查询", "编号", "哪个项目", "查一下"]:
+            with self.subTest(prefix=prefix):
+                r = self.gw.retrieve(prefix + " RP-55 温度多少？")
+                self.assertEqual(r.references[0].doc_id, target["doc_id"])
+
     def test_explicit_project_cannot_fall_back_to_other_project(self):
         self.add("other", "盘点", "夜莺项目仪器 TP-36 暂存一层。")
         self.knn.return_value = []

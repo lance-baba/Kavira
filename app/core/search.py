@@ -1519,6 +1519,23 @@ def identifiers(text: str) -> set[str]:
     return {m.group().lower() for m in _CODE.finditer(text or "")}
 
 
+def _code_scope(query: str) -> tuple[str, bool] | None:
+    """识别“名称 [项目] 编号”。普通查询动词、通用编号和多对象比较不限定项目。"""
+    code = _CODE.search(query)
+    if not code:
+        return None
+    prefix = query[:code.start()].strip().removesuffix("的")
+    name = re.sub(r"^(?:请问|查询|查一下|查找)\s*", "", prefix)
+    explicit = name.endswith("项目")
+    name = name.removesuffix("项目").strip()
+    if (not re.fullmatch(r"[\u3400-\u9fff]{2,12}", name)
+            or not _is_usable_term(name) or _has_qchar(name)
+            or name in {"编号", "设备", "仪器", "资产", "测点", "记录", "所有", "各个", "全部"}
+            or re.search(r".+[和与及或].+", name)):
+        return None
+    return name, explicit
+
+
 # 数值型问句明确给出了单位时，纯语义近邻还须有对应量值。
 # 只检查原文，不使用路径、相似度或检索元数据推断数值。
 _UNIT = r"(工作日|自然日|小时|分钟|秒钟|秒|天|周|月|年|元|毫米|厘米|公里|米|千克|公斤)"
@@ -1880,22 +1897,21 @@ def hybrid_search(
         rest_items = [r for r in ranked[1:] if r[0] not in cont_pids][:rest_cap]
         ranked = [lead_item] + cont_items + rest_items
 
-    # 同一个编号可被不同项目复用。只解析结构明确的「限定词 编号」。
-    # 未明确说“项目”时只调整顺序，不把任意修饰词当成项目名。
+    # 同号不等于同一项目。只在问句或候选中有项目标记时收紧范围。
     if len(codes) == 1 and not result.coverage:
-        prefix = query[:_CODE.search(query).start()].strip()
-        qualifier = re.fullmatch(r"(?:请问|查询)?([\u3400-\u9fff]{2,12}?)(项目)?", prefix)
-        if qualifier and not re.search(r"(和|与|及|哪个|哪些|什么|所有|各个)", prefix):
-            name, explicit = qualifier.groups()
+        scope = _code_scope(query)
+        if scope:
+            name, explicit = scope
 
-            def matches_project(row):
+            matched, unmarked = [], []
+            for row in ranked:
                 parent = row[2]
-                return name in parent["content"] or name in titles.get(parent["doc_id"], "")
-
-            if explicit:
-                ranked = [row for row in ranked if matches_project(row)]
-            else:
-                ranked.sort(key=matches_project, reverse=True)
+                text = titles.get(parent["doc_id"], "") + "\n" + parent["content"]
+                if name in text:
+                    matched.append(row)
+                elif not explicit and not re.search(r"[\u3400-\u9fff]{2}项目", text):
+                    unmarked.append(row)
+            ranked = matched + unmarked
 
     if ana.question_type != "coverage":
         ranked = ranked[:max(top_k_parents, 1)]
