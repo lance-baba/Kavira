@@ -897,6 +897,7 @@ def _make_fake_repo(root: Path, *, with_site_packages: bool = True,
     (root / "app" / "core" / "library.py").write_text(
         "DATA_FORMAT_VERSION = 1\n", encoding="utf-8")
     (root / "app" / "launcher.py").write_text("# fake launcher\n", encoding="utf-8")
+    shutil.copy2(REPO / "stop-windows.bat", root / "stop-windows.bat")
     for name in ("build_release.py", "release_integrity.py", "collect_licenses.py",
                  "install_windows.py"):
         shutil.copy2(REPO / "scripts" / name, root / "scripts" / name)
@@ -992,6 +993,8 @@ def _t_fake_repo_strict_build(tmp: Path) -> None:
     check("A3-14c 依赖锁 SHA256 == 实际锁文件",
           info["dependency_lock_sha256"] ==
           ri.sha256_file(repo / "requirements-release.lock"))
+    check("A3-14 随包退出脚本与仓库一致",
+          (root / "payload/stop-windows.bat").read_bytes() == (REPO / "stop-windows.bat").read_bytes())
     check("A3-14d 随包安装器带介质校验实现",
           (root / "installer" / "release_integrity.py").is_file())
     check("A3-14e LICENSES 完整且无待复核",

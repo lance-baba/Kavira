@@ -134,20 +134,18 @@ def run_index_writable_tests() -> None:
         denied = _deny_write(p)
         try:
             if not denied:
-                # 非 Windows / icacls 不可用：模拟「清属性无效且改名被拒」
-                _orig = db_mod._clear_readonly_and_retry
-                _orig_rename = Path.rename
-                db_mod._clear_readonly_and_retry = lambda _p: False
+                # 同时模拟首次写入和后续修复被拒绝。只影响 db 模块的测试文件。
+                from unittest.mock import patch
 
-                def _refuse(self, target):
-                    raise PermissionError(13, "Access is denied")
+                def denied_open(path, mode, *args, **kwargs):
+                    if path == p and mode == "r+b":
+                        raise PermissionError(13, "Access is denied")
+                    return open(path, mode, *args, **kwargs)
 
-                Path.rename = _refuse
-                try:
+                with patch.object(db_mod, "open", denied_open, create=True), \
+                     patch.object(db_mod, "_clear_readonly_and_retry", return_value=False), \
+                     patch.object(Path, "rename", side_effect=PermissionError(13, "Access is denied")):
                     r = db_mod.resolve_index_db()
-                finally:
-                    Path.rename = _orig_rename
-                    db_mod._clear_readonly_and_retry = _orig
             else:
                 r = db_mod.resolve_index_db()
             check("C1 ACL 拒绝时降级到本机索引缓存",

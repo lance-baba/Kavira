@@ -280,6 +280,9 @@ def _t_c_retrieval() -> None:
         skip("C", why)
         return
 
+    from app.core import index_bg
+    was_stopping = index_bg._STOPPING
+    old_library = os.environ.get("KAVIRA_LIBRARY")
     tmp = Path(tempfile.mkdtemp(prefix="a42b-rag-"))
     os.environ["KAVIRA_LIBRARY"] = str(tmp / "Library")
     from app.core import paths as _paths
@@ -364,7 +367,13 @@ def _t_c_retrieval() -> None:
                 except Exception:  # noqa: BLE001
                     pass
     finally:
-        os.environ.pop("KAVIRA_LIBRARY", None)
+        if old_library is None:
+            os.environ.pop("KAVIRA_LIBRARY", None)
+        else:
+            os.environ["KAVIRA_LIBRARY"] = old_library
+        # 私有上下文 shutdown 会关闭进程共享的索引队列，后续剪藏必须恢复原状态。
+        if not was_stopping:
+            index_bg.start()
         _paths.NOTES_DIR = orig_notes
         # 还原全局 db 单例：C 的 boot 会把它重指到私有 tmp/cache.db，
         # 其 shutdown 又会置 None；还原回套件共享 db，杜绝跨测试串库。

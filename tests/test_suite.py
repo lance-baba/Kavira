@@ -584,6 +584,7 @@ def test_ollama_autostart() -> None:
     from app.core import ollama_runtime as R
 
     real_reachable = R.reachable
+    real_os = R.os
     real_find = R.find_ollama_exe
     real_spawn = R._spawn_serve
     host = "http://127.0.0.1:11434"
@@ -602,6 +603,12 @@ def test_ollama_autostart() -> None:
               out["enabled"] is False and out["started"] is False
               and "未启用" in out["reason"], str(out))
 
+        if os.name != "nt":
+            from types import SimpleNamespace
+            out = R.ensure_running(host, enabled=True)
+            check("非 Windows 不启动本地进程", not out["started"] and "非 Windows" in out["reason"])
+            # 下面三项只验证 Windows 分支逻辑，进程查找、启动与探测均使用替身。
+            R.os = SimpleNamespace(name="nt")
         # 3) 启用但找不到 ollama → 如实报「未找到」，不抛异常
         R.find_ollama_exe = lambda: None                    # type: ignore[assignment]
         out = R.ensure_running(host, enabled=True)
@@ -629,6 +636,7 @@ def test_ollama_autostart() -> None:
         check("拉起后始终不可达 → 有界返回并说明原因（不无限等）",
               out["started"] is False and "仍不可达" in out["reason"], str(out))
     finally:
+        R.os = real_os
         R.reachable = real_reachable        # type: ignore[assignment]
         R.find_ollama_exe = real_find       # type: ignore[assignment]
         R._spawn_serve = real_spawn         # type: ignore[assignment]
@@ -1112,7 +1120,11 @@ def test_alert_classification() -> None:
         return lambda sec, key, dflt="": base.get(key, dflt)
 
     # A. 全链路不可用 → 必须有可行动告警
-    r1 = embedder.resolve(mkcfg(), ollama_healthy=lambda: False)
+    # 明确制造资源缺失，即使 CI 目录里有真实 E5 也能覆盖降级分支。
+    from unittest.mock import patch
+    missing = (None, "MISSING", "合成测试无资源")
+    with patch.object(embedder, "load_embedding_resource", return_value=missing):
+        r1 = embedder.resolve(mkcfg(), ollama_healthy=lambda: False)
     check("全部嵌入源不可用 → 给出告警",
           any("全部不可用" in w for w in r1.warnings), str(r1.warnings))
     check("降级过程信息进 notes 而非 warnings",
@@ -1121,7 +1133,8 @@ def test_alert_classification() -> None:
     check("warnings 与 notes 无重复项", not (set(r1.warnings) & set(r1.notes)))
 
     # B. 降级成功 —— 用户实际遇到的场景：必须零告警
-    r2 = embedder.resolve(mkcfg(), ollama_healthy=lambda: True)
+    with patch.object(embedder, "load_embedding_resource", return_value=missing):
+        r2 = embedder.resolve(mkcfg(), ollama_healthy=lambda: True)
     check("降级成功时不产生任何告警", r2.source == "ollama" and not r2.warnings,
           f"source={r2.source} warnings={r2.warnings}")
 

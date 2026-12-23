@@ -1,7 +1,7 @@
 /* Collections 前端回归（jsdom，纯管理视图逻辑）
  * 运行：NODE_PATH=<workspace>/node_modules node tests/test_collections_ui.mjs
  * 覆盖：分类下拉填充 / 列表项 ⋯ 按钮 / 显示标题覆盖 / 类目标签 / 分类筛选 /
- *        回收站视图 / ⋯ 菜单（正常 3 项 · 回收站 1 项）
+ *        回收站视图 / ⋯ 菜单（正常 3 项 · 回收站 2 项及删除确认）
  * 只验证「组织 / 浏览」逻辑；不触碰检索与正文。
  */
 import { readFileSync } from "node:fs";
@@ -39,7 +39,9 @@ const COLL = {
   display_titles: { d1: "自定义标题A" },
   trash: [],
 };
+let purgePosts = 0;
 window.fetch = (url) => {
+  if (String(url) === "/api/notes/purge") purgePosts++;
   const u = String(url);
   if (u.includes("/api/collections")) return Promise.resolve({ json: () => Promise.resolve({ code: 200, data: COLL }) });
   if (u.includes("/api/notes")) return Promise.resolve({ json: () => Promise.resolve({ code: 200, data: NOTES }) });
@@ -106,11 +108,20 @@ ok("⋯ 菜单含 3 个选项（编辑标题 / 分类 / 移入回收站）",
 ok("⋯ 菜单含『移入回收站』", !!menu && menu.textContent.includes("移入回收站"));
 T._closePop();
 
-// 6. ⋯ 菜单（回收站视图 → 只有恢复）
+// 6. ⋯ 菜单（回收站视图 → 恢复和永久删除）
 T.openNoteMenu(moreBtn, NOTES[0], true);
 const menu2 = doc.querySelector(".pop-layer .menu");
-ok("回收站中 ⋯ 菜单只有『恢复』",
-  !!menu2 && menu2.querySelectorAll("button").length === 1 && menu2.textContent.includes("恢复"));
+const purge = menu2 && menu2.querySelector("button.danger[data-act=purge]");
+ok("回收站只提供恢复和永久删除",
+  !!purge && menu2.querySelectorAll("button").length === 2 &&
+  menu2.querySelector("button[data-act=restore]")?.textContent === "恢复" && purge.textContent === "永久删除");
+purge?.click();
+const popup = realQS(".modal");
+ok("永久删除前明确警告且默认保留原件",
+  popup?.textContent.includes("不可撤销") && popup.querySelector("#_purgeOrig")?.checked === false);
+popup?.querySelector("[data-cancel]")?.click();
+await tick();
+ok("取消后弹层关闭且从未发送删除请求", !realQS(".modal") && purgePosts === 0);
 T._closePop();
 
 // 7. 分类弹层含「删除类目」入口（前端补齐的管理动作）
