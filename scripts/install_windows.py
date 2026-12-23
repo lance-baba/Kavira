@@ -193,7 +193,10 @@ def _read_marker_library(app_target: Path) -> Path | None:
     marker = app_target / LIBRARY_MARKER
     if marker.is_file():
         try:
-            p = Path(marker.read_text(encoding="utf-8").strip())
+            text = marker.read_text(encoding="utf-8-sig").strip()
+            if text == "../Kavira-Data":
+                return app_target.parent / LIBRARY_DIRNAME
+            p = Path(text)
             if p.is_absolute():
                 return p
         except Exception:
@@ -204,6 +207,14 @@ def _read_marker_library(app_target: Path) -> Path | None:
 # ---------------------------------------------------------------------------
 # 用户级安装记录（install_state.json）—— 跨会话定位真实安装位置
 # ---------------------------------------------------------------------------
+def _uncertain_marker(app_target: Path, marked: Path | None) -> bool:
+    if not (app_target / LIBRARY_MARKER).exists():
+        return False
+    sibling = app_target.parent / LIBRARY_DIRNAME
+    return (not marked or not marked.is_dir() or
+            (marked != sibling and marked.name.lower() == sibling.name.lower() and sibling.is_dir()))
+
+
 def _state_dir() -> Path:
     """Kavira 自己的用户级配置区。
 
@@ -463,17 +474,16 @@ def _copy_to_staging(payload: Path, staging: Path) -> None:
 
 def _write_launcher(app_dir: Path, library_target: Path) -> None:
     # 用户双击入口：自动开浏览器（**不含 --no-browser**）
-    (app_dir / LIBRARY_MARKER).write_text(str(library_target), encoding="utf-8")
+    # 只有程序旁边的标准随行库会随 App 移动。独立资料库仍记录绝对位置。
+    portable = library_target.resolve() == app_dir.resolve().parent / LIBRARY_DIRNAME
+    location = "../Kavira-Data" if portable else str(library_target.resolve())
+    (app_dir / LIBRARY_MARKER).write_text(location, encoding="utf-8")
     # 用 pythonw.exe 启动 → **不弹出控制台窗口**（客户版核心体验）。
-    # `start ""` 让批处理立即退出、不留常驻控制台；Library 仍由本脚本从 marker 注入
-    # KAVIRA_LIBRARY（runtime 只读环境变量、不读 marker —— 故入口必须保留 .bat）。
+    # Python 直接读取 UTF-8 标记，保留调用者主动指定的环境覆盖。
     lines = [
         "@echo off",
         "setlocal",
         "cd /d \"%~dp0\"",
-        f"if exist {LIBRARY_MARKER} (",
-        f"  set /p KAVIRA_LIBRARY=<{LIBRARY_MARKER}",
-        ")",
         "set PYTHONUTF8=1",
         "set PYTHONIOENCODING=utf-8",
         "set PYTHONDONTWRITEBYTECODE=1",
@@ -751,9 +761,13 @@ def uninstall(*, app_target_cli: Path | None = None,
     # ⚠ marker 优先于 CLI：marker 是**已装 App 自己记录的真实资料路径**；
     #   若让 CLI 覆盖，一次传错的 --library-target 就可能删掉无关目录 / 漏删真实资料。
     marker = _read_marker_library(app_target)
+    if _uncertain_marker(app_target, marker):
+        print(T("资料库位置无法确认，已中止卸载。请先启动程序核对位置。",
+                "Library location is uncertain. Start Kavira and confirm the folder before uninstalling."))
+        return 2
     if marker is not None:
         library_target: Path = marker
-    elif state and state.get("library_path"):
+    elif state and state.get("library_path") and _state_app_target() == app_target:
         library_target = Path(state["library_path"]).resolve()
     elif library_target_cli is not None:
         library_target = Path(library_target_cli).resolve()
@@ -1027,8 +1041,12 @@ def main(argv: list[str] | None = None) -> int:
         # marker 是这个 App **自己记下的真实资料位置**，优先于安装记录与默认值。
         library_target = (Path(args.library_target).resolve() if args.library_target
                           else (_read_marker_library(app_target)
-                                or _state_library_target()
+                                or (_state_library_target() if _state_app_target() == app_target else None)
                                 or _default_library_target(app_target)))
+        if not args.library_target and _uncertain_marker(app_target, _read_marker_library(app_target)):
+            print(T("请先双击程序目录中的 start-windows.bat 选择资料库。",
+                    "Run start-windows.bat to locate your library."))
+            return 2
         nb = getattr(args, "no_browser", False)
         return _run(app_target, library_target, args.port, no_browser=nb)
 
@@ -1037,8 +1055,14 @@ def main(argv: list[str] | None = None) -> int:
     #   显式 --app-target → 校验后使用；否则 TTY 下可交互输入；否则**已装位置**/默认。
     app_target = _resolve_app_target(getattr(args, "app_target", None),
                                      interactive=True, release_root=release_root)
+    marked = _read_marker_library(app_target)
+    if not args.library_target and _uncertain_marker(app_target, marked):
+        print(T("旧资料库位置不确定，请先打开程序重新选择或指定 --library-target。",
+                "Confirm your existing library first or specify --library-target."))
+        return 2
+    prior = _state_library_target() if _state_app_target() == app_target else None
     library_target = (Path(args.library_target).resolve() if args.library_target
-                      else (_state_library_target() or _default_library_target(app_target)))
+                      else (marked or prior or _default_library_target(app_target)))
     return install(
         release_root, app_target, library_target,
         launch=getattr(args, "launch", False),

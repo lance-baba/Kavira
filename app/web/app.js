@@ -37,8 +37,8 @@ const I18N_EN = {
     "<b>Welcome to Kavira.</b> I search your local library for the most relevant passages, compose an answer, and cite the source of every claim. Your data stays on this machine by default: local search and local AI need no upload. If you configure a cloud AI, the question and the relevant snippets are sent to the provider you choose.",
   "向你的知识库提问…  (Enter 发送 / Shift+Enter 换行)": "Ask your knowledge base…  (Enter to send / Shift+Enter for a new line)",
   "发送": "Send",
-  "问答需激活后使用 —— 到「设置 → 产品授权」激活；笔记浏览与本地搜索不受限制。":
-    "Q&A requires activation — activate under Settings → Product License. Browsing notes and local search stay available.",
+  "到「笔记」页可免费搜索正文。使用问答请先到「设置 → 产品授权」激活。":
+    "Search text for free in Notes. For Q&A, activate under Settings → Product License.",
   "检索知识库…": "Searching the knowledge base…",
   "无法连接本地服务（Kavira 可能已退出）：": "Cannot reach the local service (Kavira may have exited): ",
   "请求失败：{0}": "Request failed: {0}",
@@ -95,7 +95,17 @@ const I18N_EN = {
 
   /* ---- 笔记 ---- */
   "已索引文档": "Indexed documents",
-  "过滤标题 / 路径…": "Filter by title / path…",
+  "搜正文、标题或路径…": "Search text, titles or paths\u2026",
+  "加载更多笔记": "Load more notes",
+  "打开已有资料库": "Open existing library",
+  "迁移请先检查空目录。恢复备份时先解压到新目录，填写包含 notes 的资料库路径，再点「打开已有资料库」。": "Check an empty folder before moving. To restore, extract the backup into a new folder. Enter the path containing notes, then click Open existing library.",
+  "打开 {0} 中的 {1} 篇笔记？\n资料库 ID 为 {2}。\n不会合并当前资料。请先保存草稿并关闭其他窗口。打开后将重新索引，若已启用云端向量，资料可能发往已配置的服务。": "Open {1} notes from {0}?\nLibrary ID is {2}.\nLibraries will stay separate. Save drafts and close other windows first. Reindexing may send documents to your configured provider if cloud embeddings are enabled.",
+  "正在搜索正文…": "Searching text\u2026",
+  "没有匹配的笔记": "No matching notes",
+  "正文检索失败": "Text search failed",
+  "正在打开资料库…": "Opening library\u2026",
+  "无法打开资料库": "Cannot open library",
+  "旧版资料库": "Legacy library",
   "按分类筛选（只筛选列表，不影响搜索 / 问答）": "Filter by collection (list only; does not affect search / Q&A)",
   "全部分类": "All collections",
   "正文": "Document",
@@ -806,12 +816,10 @@ function applyLicenseGate(d) {
     const el = $(sel); if (!el) return;
     el.disabled = off; el.title = off ? t("需激活后使用") : "";
   };
-  if (!S.licenseOK) {
-    dis("#btnCapture", true); dis("#capUrl", true); dis("#btnSend", true);
-  } else {
-    dis("#btnCapture", false); dis("#capUrl", false);
-    // btnSend 交回 send() 自己管理（避免问答流式期间被抢管）
-  }
+  dis("#btnCapture", !S.licenseOK);
+  dis("#capUrl", !S.licenseOK);
+  dis("#btnSend", !S.licenseOK);
+  if (S.busy) $("#btnSend").disabled = true;
   show("#capGate", !S.licenseOK);
   show("#chatGate", !S.licenseOK);
 }
@@ -991,7 +999,7 @@ async function send() {
     bub.innerHTML = '<div class="alert err" style="margin:0">' + esc(t("请求失败：{0}", e.message)) + "</div>";
   } finally {
     S.busy = false;
-    $("#btnSend").disabled = false;
+    $("#btnSend").disabled = !S.licenseOK;
     $("#chatScroll").scrollTop = $("#chatScroll").scrollHeight;
   }
 }
@@ -1415,20 +1423,27 @@ function initDropZone() {
 }
 
 /* ---------------------------- 笔记 ---------------------------- */
-let noteCache = [];
-async function loadNotes() {
-  let r;
+let noteCache = [], noteOffset = 0, noteLoadSeq = 0, searchSeq = 0, searchTimer;
+async function loadNotes(append = false) {
+  const seq = ++noteLoadSeq, offset = append ? noteOffset : 0;
+  const more = $("#btnMoreNotes");
+  if (more) more.disabled = true;
   try {
-    r = await api("/api/notes?limit=500");
+    const r = await api("/api/notes?limit=500&offset=" + offset);
+    if (seq !== noteLoadSeq) return;
+    if (r.code !== 200) throw new Error(r.message || t("读取文档列表失败"));
+    const rows = r.data || [];
+    noteOffset = offset + rows.length;
+    noteCache = append ? [...new Map(noteCache.concat(rows).map(n => [n.doc_id, n])).values()] : rows;
+    if (more) more.hidden = !r.has_more;
+    $("#docCount").textContent = noteCache.length + (r.has_more ? "+" : "");
+    await loadCollections();
+    if (seq === noteLoadSeq) renderNoteList();
   } catch (e) {
-    // 服务已停（如启动窗口被关）时给出明确提示，而不是静默保持旧列表
-    toast(e.message || t("读取文档列表失败"), 5200);
-    return;
+    if (seq === noteLoadSeq) toast(e.message || t("读取文档列表失败"), 5200);
+  } finally {
+    if (more && seq === noteLoadSeq) more.disabled = false;
   }
-  noteCache = r.data || [];
-  $("#docCount").textContent = noteCache.length;
-  await loadCollections();   // 分类是管理视图数据；拉不到也不能阻断笔记列表
-  renderNoteList();
 }
 /* -------------------- Collections（资料集）：用户组织层 --------------------
  * 只做「组织 / 浏览 / 筛选」：类目、一篇多分类、显示标题、回收站。
@@ -1471,6 +1486,24 @@ function renderCollectionFilter() {
 function renderNoteList() {
   const kw = $("#noteFilter").value.trim().toLowerCase();
   const cf = $("#noteCollectionFilter") ? $("#noteCollectionFilter").value : "";
+  const seq = ++searchSeq;
+  clearTimeout(searchTimer);
+  const searching = !!kw && cf !== "__trash__";
+  paintNoteList(kw, cf, [], searching ? t("正在搜索正文…") : "");
+  if (!searching) return;
+  searchTimer = setTimeout(async () => {
+    try {
+      const r = await api("/api/search?local_only=1&top_k=50&q=" + encodeURIComponent(kw));
+      if (seq !== searchSeq) return;
+      if (r.code !== 200) throw new Error(r.message);
+      paintNoteList(kw, cf, r.data.references || []);
+    } catch (e) {
+      if (seq === searchSeq) paintNoteList(kw, cf, [], t("正文检索失败"));
+    }
+  }, 260);
+}
+
+function paintNoteList(kw, cf, refs, hint = "") {
   const inTrash = cf === "__trash__";
   // 回收站视图 vs 正常视图：正常视图永远不含已软删的笔记
   let list = noteCache.filter(n => isTrashed(n) === inTrash);
@@ -1480,26 +1513,36 @@ function renderNoteList() {
       (docDisplayTitle(n) || "").toLowerCase().includes(kw)
       || (n.title || "").toLowerCase().includes(kw) || (n.rel_path || "").toLowerCase().includes(kw));
   }
+  const hits = new Map(), byId = new Map(noteCache.map(n => [n.doc_id, n]));
+  for (const ref of refs) {
+    if (hits.has(ref.path) || isTrashed(ref)) continue;
+    if (cf && !(collCache.membership[ref.doc_id] || []).includes(cf)) continue;
+    hits.set(ref.path, ref);
+  }
+  const matches = [...hits.values()].map(ref => byId.get(ref.doc_id) || { ...ref, rel_path: ref.path });
+  list = matches.concat(list.filter(n => !hits.has(n.rel_path)));
+  const empty = inTrash ? t("回收站是空的。") : kw ? t("没有匹配的笔记") : t("暂无文档，去「剪藏」页录入一篇吧。");
   $("#noteList").innerHTML = list.map(n => {
+    const hit = hits.get(n.rel_path);
     const tags = docCollections(n.doc_id)
       .map(c => '<span class="tag">' + esc(c.name) + "</span>").join("");
     return '<div class="list-item" data-path="' + esc(n.rel_path) + '">' +
       '<div class="t">' + esc(docDisplayTitle(n)) + "</div>" +
       '<div class="m"><span>' + esc(n.rel_path) + "</span>" +
       (n.status === "partial_fallback" ? '<span class="pill warn">' + esc(t("快照")) + "</span>" : "") +
-      "<span>" + esc(t("{0} 切片", n.chunks || 0)) + "</span></div>" +
+      (hit ? "" : "<span>" + esc(t("{0} 切片", n.chunks || 0)) + "</span>") + "</div>" +
+      (hit ? '<div class="hint">' + esc(hit.snippet) + "</div>" : "") +
       (tags ? '<div class="tags">' + tags + "</div>" : "") +
       '<button class="more" title="' + attrEsc(t("更多操作")) + '">⋯</button>' +
     "</div>";
-  }).join("") || '<div class="hint">'
-    + esc(inTrash ? t("回收站是空的。") : t("暂无文档，去「剪藏」页录入一篇吧。")) + "</div>";
+  }).join("") + (hint || !list.length ? '<div class="hint">' + esc(hint || empty) + "</div>" : "");
 
   $$("#noteList .list-item").forEach(el => {
-    el.onclick = () => openNoteItem(el);
+    el.onclick = () => openNoteItem(el, hits.get(el.dataset.path), ++NOTE_NAV_SEQ, kw ? [kw] : []);
     const btn = el.querySelector(".more");
     if (btn) btn.onclick = (e) => {
       e.stopPropagation();
-      const n = noteCache.find(x => x.rel_path === el.dataset.path);
+      const n = list.find(x => x.rel_path === el.dataset.path);
       if (n) openNoteMenu(btn, n, inTrash);
     };
   });
@@ -1813,6 +1856,18 @@ async function openNoteByPath(path, jump, nav, terms) {
     await loadNotes();
     if (nav != null && nav !== NOTE_NAV_SEQ) return;
     el = find();
+  }
+  // 引用可能位于尚未加载的页，按精确路径补取，仍检查回收站。
+  if (!el) {
+    const r = await api("/api/notes?limit=1&path=" + encodeURIComponent(path));
+    if (nav != null && nav !== NOTE_NAV_SEQ) return;
+    const n = (r.data || []).find(x => x.rel_path === path && !isTrashed(x));
+    if (n) {
+      if (!noteCache.some(x => x.doc_id === n.doc_id)) noteCache.push(n);
+      if ($("#noteCollectionFilter")) $("#noteCollectionFilter").value = "";
+      renderNoteList();
+      el = find();
+    }
   }
   if (!el) { toast(t("找不到该笔记（可能已被删除）"), 3200); return; }
   el.scrollIntoView({ block: "center" });
@@ -2988,7 +3043,7 @@ async function doActivate() {
   });
   const d = r.data || {};
   toast((d.ok ? "✅ " : "⚠ ") + (r.message || ""));
-  if (d.ok) { $("#licCode").value = ""; renderLicense(d.state || {}); pollStatus(false); }
+  if (d.ok) { $("#licCode").value = ""; renderLicense(d.state || {}); applyLicenseGate({ license: d.state }); pollStatus(false); }
 }
 
 async function doClearLicense() {
@@ -2996,7 +3051,7 @@ async function doClearLicense() {
   const r = await api("/api/license/clear", { method: "POST", body: "{}" });
   const d = r.data || {};
   toast(r.message || t("已清除"));
-  renderLicense(d.state || {}); pollStatus(false);
+  renderLicense(d.state || {}); applyLicenseGate({ license: d.state }); pollStatus(false);
 }
 
 /* ---------------------------- 标签页 ---------------------------- */
@@ -3081,6 +3136,7 @@ async function ddCheck() {
   btn.disabled = true;
   try {
     const r = await api("/api/datadir/precheck", { method: "POST", body: JSON.stringify({ target }) });
+    if (target !== $("#ddTarget").value.trim() || DD_BUSY) return;
     const d = r.data || {};
     // ⚠ 后端统一用 code 字段表示成败（不是 ok）——判断错会让「预检通过」永远显示成失败。
     if (r.code === 200) {
@@ -3101,17 +3157,37 @@ async function ddCheck() {
   }
 }
 
-async function ddMigrate() {
-  if (!DD_TARGET) return;
-  if (!confirm(t("将把现有资料完整复制到：\n\n　{0}\n\n· 复制期间请勿关闭电脑或拔出磁盘\n· 完成后会重新打开资料库，页面会短暂无响应\n· 旧目录会原样保留，等你确认没问题后自己删除\n\n确定开始迁移吗？", DD_TARGET))) return;
+async function ddOpen() {
+  const target = $("#ddTarget").value.trim();
+  if (!target || DD_BUSY) return;
+  const box = $("#ddResult");
+  box.textContent = t("正在检查…");
+  try {
+    const r = await api("/api/datadir/inspect", { method: "POST", body: JSON.stringify({ target }) });
+    if (target !== $("#ddTarget").value.trim() || DD_BUSY) return;
+    if (r.code !== 200) throw new Error(r.message || t("无法打开资料库"));
+    const d = r.data;
+    box.textContent = "";
+    if (confirm(t("打开 {0} 中的 {1} 篇笔记？\n资料库 ID 为 {2}。\n不会合并当前资料。请先保存草稿并关闭其他窗口。打开后将重新索引，若已启用云端向量，资料可能发往已配置的服务。", d.path, d.notes, d.library_id || t("旧版资料库")))) await ddMigrate(d);
+  } catch (e) {
+    box.textContent = e.message || t("无法打开资料库");
+  }
+}
+
+async function ddMigrate(existing = null) {
+  if (DD_BUSY || (!existing && !DD_TARGET)) return;
+  if (!existing && !confirm(t("将把现有资料完整复制到：\n\n　{0}\n\n· 复制期间请勿关闭电脑或拔出磁盘\n· 完成后会重新打开资料库，页面会短暂无响应\n· 旧目录会原样保留，等你确认没问题后自己删除\n\n确定开始迁移吗？", DD_TARGET))) return;
   const btn = $("#btnDdMigrate"), chk = $("#btnDdCheck"), inp = $("#ddTarget");
   DD_BUSY = true;
+  $("#btnDdOpen").disabled = true;
   btn.disabled = true; chk.disabled = true; inp.disabled = true;
   $("#ddProgress").hidden = false;
   $("#ddBar").style.width = "0%";
-  $("#ddStage").textContent = t("正在启动迁移任务…");
+  $("#ddStage").textContent = existing ? t("正在打开资料库…") : t("正在启动迁移任务…");
   try {
-    const r = await api("/api/datadir/migrate", { method: "POST", body: JSON.stringify({ target: DD_TARGET }) });
+    const body = existing ? { target: existing.path, identity: existing.identity } : { target: DD_TARGET };
+    const r = await api(existing ? "/api/datadir/open" : "/api/datadir/migrate",
+      { method: "POST", body: JSON.stringify(body) });
     if (r.code !== 202) {       // 409 已在迁移 / 400 目标不合规 —— 都别开始轮询
       $("#ddStage").innerHTML = '<span style="color:var(--danger)">' +
         esc(r.message || t("无法开始迁移")) + "</span>";
@@ -3134,6 +3210,11 @@ function ddPoll() {
     if (p.busy) return;                      // 还在跑 → 继续轮询
     clearInterval(DD_TIMER); DD_TIMER = null;
     const res = p.result || {};
+    if (res.ok && res.opened) {
+      ddFinish();
+      location.reload();  // 清除上一个库的会话、正文和引用
+      return;
+    }
     if (res.ok) {
       $("#ddStage").innerHTML =
         '<span style="color:var(--ok)">' + esc(t("✓ 迁移完成：共 {0} 个文件 / {1}，用时 {2} 秒",
@@ -3179,6 +3260,7 @@ function ddFinish() {
   if (DD_TIMER) { clearInterval(DD_TIMER); DD_TIMER = null; }
   $("#btnDdCheck").disabled = false;
   $("#ddTarget").disabled = false;
+  $("#btnDdOpen").disabled = false;
 }
 
 /* ---------------------------- 绑定 ---------------------------- */
@@ -3191,6 +3273,7 @@ $("#btnCapture").onclick = doCapture;
 $("#capUrl").addEventListener("keydown", e => { if (e.key === "Enter") doCapture(); });
 $("#btnSaveNote").onclick = doSaveNote;
 $("#noteFilter").oninput = renderNoteList;
+if ($("#btnMoreNotes")) $("#btnMoreNotes").onclick = () => loadNotes(true);
 $("#noteCollectionFilter").onchange = renderNoteList;
 $("#btnCfgSave").onclick = () => saveConfig(false);
 $("#btnCfgReload").onclick = loadConfig;
@@ -3202,7 +3285,13 @@ if ($("#btnLicCopy")) $("#btnLicCopy").onclick = copyDeviceCode;
 if ($("#btnLicActivate")) $("#btnLicActivate").onclick = doActivate;
 if ($("#btnLicClear")) $("#btnLicClear").onclick = doClearLicense;
 if ($("#btnDdCheck")) $("#btnDdCheck").onclick = ddCheck;
-if ($("#btnDdMigrate")) $("#btnDdMigrate").onclick = ddMigrate;
+if ($("#btnDdMigrate")) $("#btnDdMigrate").onclick = () => ddMigrate();
+if ($("#btnDdOpen")) $("#btnDdOpen").onclick = ddOpen;
+if ($("#ddTarget")) $("#ddTarget").oninput = () => {
+  DD_TARGET = "";
+  $("#btnDdMigrate").disabled = true;
+  $("#ddResult").textContent = "";
+};
 if ($("#btnDdExport")) $("#btnDdExport").onclick = ddExport;
 
 $("#btnShutdown").onclick = async () => {

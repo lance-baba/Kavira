@@ -29,6 +29,8 @@ cache.db 里的 ``rel_path`` 全是**相对 DATA_DIR** 的 POSIX 路径，
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import stat
@@ -47,12 +49,6 @@ log = get_logger()
 #: 不参与迁移的**可再生 / 临时**数据：日志会随环境重新生成，Chrome profile 是临时目录。
 #: ⚠ 除此之外的东西一律照搬 —— 包括各类 ``.bak``（含父块正文，丢了不可逆）。
 SKIP_NAMES = frozenset({"kavira.log", "temp_chrome_profile"})
-
-#: 迁移校验时对 Markdown 正文的抽样规模：按总文件数的 1/20，夹在 [200, 5000] 之间。
-#: 小库保持原有开销，大库则真正查得动（固定 200 篇在 4 万篇库里等于没查）。
-MD_SAMPLE_RATIO = 20
-MD_SAMPLE_MIN = 200
-MD_SAMPLE_MAX = 5000
 
 #: 给用户**预估耗时**用的保守吞吐（MB/s）。
 #: 刻意取偏保守的值：宁可实际比预告快，也不要说完「2 分钟」却跑了 10 分钟 ——
@@ -134,7 +130,7 @@ def _measure_library(root: Path) -> dict:
             try:
                 with os.scandir(cur) as it:
                     for e in it:
-                        if e.name in SKIP_NAMES:
+                        if not rel and e.name in SKIP_NAMES:
                             continue
                         child = f"{rel}/{e.name}" if rel else e.name
                         try:
@@ -180,7 +176,7 @@ def _dir_stats(root: Path, skip: frozenset[str] = SKIP_NAMES) -> tuple[int, int]
                 with os.scandir(cur) as it:
                     for e in it:
                         try:
-                            if e.name in skip:
+                            if cur == str(root) and e.name in skip:
                                 continue
                             if e.is_dir(follow_symlinks=False):
                                 stack.append(e.path)
@@ -267,7 +263,7 @@ def precheck(target_raw: str) -> dict:
         return {"ok": False, "path": "", "errors": ["请填写目标目录"], "warnings": []}
     try:
         dst = Path(raw).expanduser()
-        dst = dst.resolve() if dst.exists() else Path(os.path.abspath(str(dst)))
+        dst = dst.resolve()
     except (OSError, ValueError) as exc:
         return {"ok": False, "path": raw, "errors": [f"路径无法解析：{exc}"], "warnings": []}
 
@@ -276,7 +272,7 @@ def precheck(target_raw: str) -> dict:
 
     if dst == src:
         errors.append(t("目标目录就是当前资料目录，无需迁移。"))
-    if dst == app or app in dst.parents:
+    if dst == app or app in dst.parents or dst in app.parents:
         errors.append(t("资料目录不能放在程序安装目录里（程序重装/回滚会连带影响资料）。"))
     if dst in src.parents:
         errors.append(t("目标目录是当前资料目录的上级 —— 会把整个资料目录套进更深的层级。"))
@@ -312,11 +308,12 @@ def precheck(target_raw: str) -> dict:
     # 分两种情形：父目录已存在 → 真写一个小探针再删（拦 U 盘写保护 / 只读介质）；
     # 父目录还不存在 → 至少确认盘符存在（拦 K:\ 这种压根没有的盘）。
     probe_root = dst if dst.is_dir() else dst.parent
+    if errors:
+        return {"ok": False, "path": str(dst), "errors": errors, "warnings": warnings}
     if probe_root.is_dir():
         try:
-            probe = probe_root / f".kavira-wprobe-{os.getpid()}"
-            probe.write_text("probe", encoding="ascii")
-            probe.unlink()
+            with tempfile.NamedTemporaryFile(dir=probe_root, prefix=".kavira-wprobe-") as probe:
+                probe.write(b"probe")
         except OSError:
             errors.append(t("目标位置没有写入权限（可能是写保护的 U 盘或只读介质）：{path}", path=probe_root))
     else:
@@ -326,6 +323,7 @@ def precheck(target_raw: str) -> dict:
 
     # 空间
     files, size = _dir_stats(src)
+    free = -1
     if dst.exists() or dst.parent.exists():
         try:
             usage = shutil.disk_usage(str(_deepest_existing(dst)))
@@ -347,8 +345,7 @@ def precheck(target_raw: str) -> dict:
         "files": files,
         "bytes": size,
         "est_migrate_seconds": _est_seconds(size, EST_MIGRATE_MBPS),
-        "free_bytes": int(shutil.disk_usage(str(_deepest_existing(dst))).free)
-        if (dst.exists() or dst.parent.exists()) else -1,
+        "free_bytes": free,
     }
 
 
@@ -563,8 +560,9 @@ def _readme_text(info: dict) -> str:
         "  1) 新建一个空文件夹，作为新的资料目录；",
         "  2) 把包里的 notes / originals / assets / metadata / snapshots 放进去；",
         "  3) library.json 也放回**资料库根目录**（它用于识别格式，放错位置会被当成旧格式）；",
-        "  4) 打开 Kavira → 设置 → 资料目录 → 迁移／指向这个文件夹；",
-        "  5) 首次启动会自动重建索引，稍等片刻即可检索与问答。",
+        "  4) 在 Kavira 的设置中填写这个文件夹的完整路径，点「打开已有资料库」并核对位置。",
+        "  5) 不合并当前库。保留原 ZIP，等待索引完成，核对正文、原件和分类。",
+        "  如需仅在本机处理，请在打开前关闭云端向量。问答需要激活和可用的模型。",
         "",
         "把这些文件放在安全的地方即可 —— 它不依赖本程序才能读懂，",
         "notes/ 下的 Markdown 用任何编辑器都能打开。",
@@ -588,7 +586,55 @@ def _human(n) -> str:
 # ---------------------------------------------------------------------------
 # 迁移主体
 # ---------------------------------------------------------------------------
-def migrate(target_raw: str, progress: Callable[..., None] | None = None) -> dict:
+def inspect_existing(target_raw: str, *, startup: bool = False) -> dict:
+    """只读预检已解压的资料。先让买家确认资料库，再检查是否仍是同一份。"""
+    from . import collections, library
+
+    try:
+        raw = Path(target_raw.strip()).expanduser()
+        if not raw.is_absolute():
+            raise ValueError("请填写资料库文件夹的完整路径")
+        dst = raw.resolve(strict=True)
+        app = paths.BASE_DIR.resolve()
+        src = paths.DATA_DIR.resolve()
+        if (not dst.is_dir() or app == dst or app in dst.parents or dst in app.parents
+                or dst == dst.parent):
+            raise ValueError("请选择独立的资料库文件夹，不要选磁盘根目录或程序目录")
+        if not startup and (src == dst or src in dst.parents or dst in src.parents):
+            raise ValueError("目标不能与当前资料库相同或互相包含")
+        inventory = _backup_inventory(dst)
+        count = sum(name.startswith("notes/") and name.lower().endswith(".md") for name in inventory)
+        lib = library.Library(dst)
+        manifest = lib.read_manifest()
+        if lib.manifest_path.exists():
+            version = manifest.get("data_version")
+            if (manifest.get("format") != library.LIBRARY_FORMAT or type(version) is not int
+                    or not 0 <= version <= library.DATA_FORMAT_VERSION):
+                raise ValueError("资料库格式不兼容或清单不完整，请检查备份版本")
+        if not count and not (manifest and lib.notes_dir.is_dir()):
+            raise ValueError("未找到笔记，请先解压备份并选择包含 notes 的目录")
+        meta = dst / "metadata" / collections.STORE_NAME
+        if meta.is_file():
+            collections._normalize(json.loads(meta.read_text(encoding="utf-8")))
+        # 标识只用于两次检查间比对，无需更改旧库或向其写入 ID。
+        st = dst.stat()
+        key = (str(dst), st.st_dev, st.st_ino, manifest, sorted(inventory.items()))
+        identity = hashlib.sha256(repr(key).encode("utf-8", "surrogatepass")).hexdigest()
+        return {"ok": True, "path": str(dst), "notes": count,
+                "library_id": str(manifest.get("library_id") or ""),
+                "identity": identity}
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        return {"ok": False, "message": str(exc)}
+
+
+def open_existing(target: str, identity: str) -> dict:
+    """打开已确认的现有库，不合并、不复制、不将备份配置写入程序。"""
+    if not identity:
+        return {"ok": False, "message": "请先核对资料库"}
+    return migrate(target, existing_id=identity)
+
+
+def migrate(target_raw: str, progress: Callable[..., None] | None = None, *, existing_id: str = "") -> dict:
     """把资料目录整体迁移到 *target_raw*。**阻塞**，调用方应放进后台线程。
 
     返回 ``{"ok":bool,"message":str,"from":…,"to":…,"files":n,"bytes":n,"seconds":s}``。
@@ -597,16 +643,15 @@ def migrate(target_raw: str, progress: Callable[..., None] | None = None) -> dic
     """
     global _LAST_RESULT
     if not _BUSY.acquire(blocking=False):
-        _LAST_RESULT = {"ok": False, "message": t("已有迁移任务在进行中")}
-        return _LAST_RESULT
+        return {"ok": False, "message": t("已有迁移任务在进行中")}
     try:
-        _LAST_RESULT = _run(target_raw, progress)
+        _LAST_RESULT = _run(target_raw, progress, existing_id)
     finally:
         _BUSY.release()
     return _LAST_RESULT
 
 
-def _run(target_raw: str, progress: Callable[..., None] | None) -> dict:
+def _run(target_raw: str, progress: Callable[..., None] | None, existing_id: str = "") -> dict:
     t0 = time.time()
     # 提前固化源与目标句柄：异常回滚要用，**不能等到 try 内部才取名**
     # （异常可能发生在给它们赋值之前，回滚时会 NameError 二次崩塌）。
@@ -619,7 +664,13 @@ def _run(target_raw: str, progress: Callable[..., None] | None) -> dict:
 
         ctx = get_ctx()
 
-        chk = precheck(target_raw)
+        if existing_id:
+            chk = inspect_existing(target_raw)
+            if not chk["ok"] or existing_id != chk["identity"]:
+                _set("failed", "资料库已变化，请重新核对", 100)
+                return {"ok": False, "message": chk.get("message", "资料库已变化，请重新核对")}
+        else:
+            chk = precheck(target_raw)
         if not chk["ok"]:
             _set("failed", chk["errors"][0], 100)
             return {"ok": False, "message": "；".join(chk["errors"]),
@@ -628,43 +679,33 @@ def _run(target_raw: str, progress: Callable[..., None] | None) -> dict:
         for w in chk.get("warnings", []):
             log.warning("迁移预检提示：%s", w)
 
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        tmp = dst.parent / f"{dst.name}.migrating-{stamp}"
-        old_marker = paths.read_library_marker()
-
-        # ---- 1) 停写：此后源目录不再有任何写入 ----
+        marker = paths.BASE_DIR / paths.LIBRARY_MARKER_NAME
+        old_marker = (marker.read_bytes() if marker.exists() else None, os.environ.get("KAVIRA_LIBRARY"))
         _set("stop", t("正在停止写入（做检查点、关闭索引）…"), 2)
         try:
-            ctx.shutdown()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("停止写入时出现异常（继续迁移）：%s", exc)
-
-        try:
-            # ---- 2) 复制 ----
-            _set("copy", t("正在复制资料…"), 3)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if tmp.exists():
-                _set("failed", t("临时目录已存在，请稍后重试"), 100)
-                return _abort(src, old_marker,
-                              t("临时目录已存在：{path}", path=tmp))
-            copied_files, copied_bytes = _copy_tree(src, tmp)
-
-            # ---- 3) 校验 ----
-            _set("verify", t("正在逐文件校验副本…"), 92)
-            problems = _verify(src, tmp)
-            if problems:
-                _set("failed", t("副本校验未通过，已保留原位置"), 100)
-                return _abort(src, old_marker,
-                              t("副本校验未通过：{detail}",
-                                detail="；".join(problems[:3])),
-                              tmp=tmp)
-
-            # ---- 4) 切换（同盘 rename，原子）----
-            _set("switch", t("正在切换到新目录…"), 96)
-            if dst.exists():
-                os.rmdir(dst)                     # 预检已确认是空目录
-            os.rename(str(tmp), str(dst))
-            tmp = None
+            report = ctx.shutdown()
+            if report and report.get("db") and not report["db"].get("checkpoint"):
+                raise RuntimeError("数据库检查点未完成，请关闭其他占用程序后重试")
+            # 预检时 WAL 和 SHM 可能尚在。关库后严禁复用预检的体积统计。
+            invalidate_stats_cache()
+            if existing_id:
+                if inspect_existing(str(dst)).get("identity") != existing_id:
+                    raise RuntimeError("资料库已变化，请重新核对")
+                copied_files = copied_bytes = 0
+            else:
+                _set("copy", t("正在复制资料…"), 3)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tmp = Path(tempfile.mkdtemp(dir=dst.parent, prefix=dst.name + ".migrating-"))
+                copied_files, copied_bytes = _copy_tree(src, tmp)
+                _set("verify", t("正在逐文件校验副本…"), 92)
+                problems = _verify(src, tmp)
+                if problems:
+                    raise RuntimeError(t("副本校验未通过：{detail}", detail="；".join(problems[:3])))
+                _set("switch", t("正在切换到新目录…"), 96)
+                if dst.exists():
+                    os.rmdir(dst)  # 只接受仍为空的目标
+                os.rename(tmp, dst)
+                tmp = None
 
             # ---- 5) 落盘 marker + 重绑路径 ----
             paths.write_library_marker(dst)
@@ -680,6 +721,11 @@ def _run(target_raw: str, progress: Callable[..., None] | None) -> dict:
             ctx.boot()
 
             # ---- 7) 验证 ----
+            if existing_id:
+                invalidate_stats_cache()
+                _set("done", "资料库已打开，正在检查索引", 100)
+                return {"ok": True, "opened": True, "kept_source": True, "from": str(src),
+                        "to": str(dst), "notes": chk["notes"], "message": "已打开已有资料库"}
             prev_notes = _count_md(src)
             now_notes = _count_md(dst)
             if prev_notes and now_notes < prev_notes:
@@ -722,7 +768,7 @@ def _count_md(root: Path) -> int:
 
 
 def _copy_tree(src: Path, dst: Path) -> tuple[int, int]:
-    """把 src 整棵复制到 dst（dst 必须不存在）。返回 (文件数, 字节数)。"""
+    """将资料复制到独立的临时目录。仅在库根目录跳过运行时文件。"""
     total_files, total_bytes = _dir_stats(src)
     done_files = done_bytes = 0
     last_report = 0.0
@@ -740,14 +786,22 @@ def _copy_tree(src: Path, dst: Path) -> tuple[int, int]:
                  min(pct, 91), files=done_files, bytes=done_bytes)
 
     dst.mkdir(parents=True, exist_ok=True)
-    for dirpath, dirnames, filenames in os.walk(src):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_NAMES]
+
+    def failed(exc):
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(src, onerror=failed):
+        if Path(dirpath) == src:
+            dirnames[:] = [d for d in dirnames if d not in SKIP_NAMES]
+            filenames[:] = [f for f in filenames if f not in SKIP_NAMES]
+        for name in dirnames + filenames:
+            st = (Path(dirpath) / name).lstat()
+            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError(f"无法核实链接目录或文件：{name}")
         rel = Path(dirpath).relative_to(src)
         out_dir = dst / rel
         out_dir.mkdir(parents=True, exist_ok=True)
         for name in filenames:
-            if name in SKIP_NAMES:
-                continue
             s = Path(dirpath) / name
             try:
                 shutil.copy2(s, out_dir / name)
@@ -760,93 +814,79 @@ def _copy_tree(src: Path, dst: Path) -> tuple[int, int]:
 
 
 def _verify(src: Path, dst: Path, sample_limit: int | None = None) -> list[str]:
-    """比对副本与源的**文件清单 + 每个文件的字节数**。
+    """独立遍历两端。迁移是低频操作，逐文件分块核对，内存不随单个附件大小增长。"""
+    def fail(exc):
+        raise exc
 
-    为什么不做全量 SHA-256：资料动辄几 GB，全量哈希会让校验比复制还慢；
-    而 ``copy2`` + 逐文件 size 比对已经能拦住「截断 / 漏拷 / 磁盘写满」这类真实故障。
-    再对 Markdown 正文做**首尾 + 长度**抽样，兜住"大小对但内容错了"。
+    def each(root):
+        for folder, dirs, files in os.walk(root, onerror=fail):
+            if Path(folder) == root:
+                dirs[:] = [d for d in dirs if d not in SKIP_NAMES]
+                files = [f for f in files if f not in SKIP_NAMES]
+            for name in files:
+                yield (Path(folder) / name).relative_to(root)
 
-    ⚠ 抽样数量必须**随库规模长**（2026-10-02 修）：原先固定 200 篇，在 4 万篇的库里
-    等于只抽查 0.5%，静默错字节几乎必然漏过去 —— 而这正是用户最不能接受的那类故障。
-    现在按总文件数取 1/20（下限 200、上限 5000），大库能查得更实，
-    而小库的校验耗时不变。
-    """
-    problems: list[str] = []
-    s_files, s_bytes = _dir_stats(src)
-    d_files, d_bytes = _dir_stats(dst)
-    if d_files != s_files:
-        problems.append(t("文件数量不一致（源 {s} / 副本 {d}）",
-                              s=s_files, d=d_files))
-    if d_bytes != s_bytes:
-        problems.append(t("总字节不一致（源 {s} / 副本 {d}）",
-                              s=s_bytes, d=d_bytes))
-    if problems:
-        return problems
-
-    if sample_limit is None:
-        sample_limit = max(MD_SAMPLE_MIN, min(MD_SAMPLE_MAX, s_files // MD_SAMPLE_RATIO))
-    checked = 0
-    for dirpath, dirnames, filenames in os.walk(src):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_NAMES]
-        if checked >= sample_limit:
-            break
-        for name in filenames:
-            if name in SKIP_NAMES or not name.endswith(".md"):
-                continue
-            if checked >= sample_limit:
-                break
-            s = Path(dirpath) / name
-            d = dst / s.relative_to(src)
-            checked += 1
-            try:
-                sb, db = s.read_bytes(), d.read_bytes()
-            except OSError as exc:
-                problems.append(t("抽样读取失败：{name}（{exc}）", name=name, exc=exc))
-                break
-            if len(sb) != len(db) or sb[:256] != db[:256] or sb[-256:] != db[-256:]:
-                problems.append(t("内容不一致：{name}", name=name))
-                break
-        if problems:
-            break
-    return problems
-
-
-def _abort(src: Path, old_marker: Path | None, message: str,
-           tmp: Path | None = None) -> dict:
-    """失败收尾：marker 写回旧值 + rebind 回旧目录 + 重新打开 + 清掉半成品。
-
-    走到这一步时源目录**始终完好**（复制阶段从未写过它），所以只要把「当前指向」
-    拨回源，用户就回到迁移前的状态。
-    """
     try:
-        if old_marker is not None:
-            paths.write_library_marker(old_marker)
-        else:
-            try:
-                (paths.BASE_DIR / paths.LIBRARY_MARKER_NAME).unlink(missing_ok=True)
-            except OSError:
-                pass
-        paths.rebind(src)
+        count = 0
+        for rel in each(src):
+            count += 1
+            if not (dst / rel).is_file():
+                return [f"文件数量不一致，缺少 {rel}"]
+            if (src / rel).stat().st_size != (dst / rel).stat().st_size:
+                return [f"总字节不一致：{rel}"]
+            with (src / rel).open("rb") as a, (dst / rel).open("rb") as b:
+                while True:
+                    block = a.read(1024 * 1024)
+                    if block != b.read(1024 * 1024):
+                        return [f"内容不一致：{rel}"]
+                    if not block:
+                        break
+        if count != sum(1 for _ in each(dst)):
+            return ["副本文件数量不一致"]
+    except OSError as exc:
+        return [f"无法校验副本：{exc}"]
+    return []
+
+
+def _abort(src: Path, old_marker: tuple, message: str, tmp: Path | None = None) -> dict:
+    """先关掉可能部分打开的新库，再恢复原路径、环境与原始标记字节。"""
+    from . import atomic_io
+    from .context import get_ctx
+
+    if tmp and tmp.exists():
+        log.warning("保留未完成的副本供核验：%s", tmp)
+    errors = []
+    ctx = get_ctx()
+    if paths.DATA_DIR != src:
         try:
-            log_util.retarget_log()
-        except Exception:  # noqa: BLE001
-            pass
-        from .context import get_ctx
-
-        get_ctx().boot()
-    except Exception as exc:  # noqa: BLE001 - 回滚本身也不能再抛给调用方
-        log.error("迁移回滚失败（请手动重启程序）：%s", exc)
-
-    if tmp is not None and Path(tmp).exists():
-        # 半成品种不删光 dir 树的情况由用户自行处理更安全；
-        # 但 DefWindows 下残留会让下一次迁移报「临时目录已存在」 —— 名字带时间戳不会撞
-        log.warning("残留的临时副本未删除（供人工核验）：%s", tmp)
+            ctx.shutdown()
+        except Exception as exc:
+            errors.append(str(exc))
+    old_bytes, old_env = old_marker
+    marker = paths.BASE_DIR / paths.LIBRARY_MARKER_NAME
+    try:
+        if old_bytes is None:
+            marker.unlink(missing_ok=True)
+        elif not marker.exists() or marker.read_bytes() != old_bytes:
+            atomic_io.atomic_write_bytes(marker, old_bytes)
+    except OSError as exc:
+        errors.append(str(exc))
+    if old_env is not None:
+        os.environ["KAVIRA_LIBRARY"] = old_env
+    else:
+        os.environ.pop("KAVIRA_LIBRARY", None)
+    paths.rebind(src)
+    try:
+        log_util.retarget_log()
+        if not errors:
+            ctx.boot()
+    except Exception as exc:
+        errors.append(str(exc))
     invalidate_stats_cache()
-
-    return {
-        "ok": False,
-        "message": t("已中止，资料保持原样（仍在 {src}）。原因：{reason}",
-                     src=src, reason=message),
-        "rolled_back": True,
-        "current": str(src),
-    }
+    if errors:
+        message = f"切换失败，未能确认回退。请勿继续写入，重启前核对原位置 {src}。{message}"
+        log.error("资料库回退异常：%s", errors)
+    else:
+        message = t("已中止，资料保持原样（仍在 {src}）。原因：{reason}", src=src, reason=message)
+    _set("failed", message, 100)
+    return {"ok": False, "message": message, "rolled_back": not errors, "current": str(src)}

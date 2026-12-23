@@ -142,7 +142,8 @@ can open the original at any time from the "Notes" tab.
 
 7. Finding and Asking
 --------------------------------------------------------------------
-Open the "Ask" tab and simply ask in plain language.
+Search in Notes before activation. After activation and model setup,
+open Ask to ask a question.
 
     Enter sends. Shift + Enter starts a new line.
 
@@ -160,13 +161,11 @@ configure one.
 Open the "Notes" tab. The note list is on the left, the content on
 the right.
 
-Two filters sit above the list:
-
-    - "Filter by title / path" narrows the list by keyword
-    - The collection dropdown narrows it by collection
-
-    (Both affect only what the list shows. They do not change the
-    scope of search or asking.)
+Enter a keyword to search text, titles or paths. Click a matching
+passage to open the source. Notes search runs locally and uses lexical
+search when cloud embeddings are configured. Collections filter the list.
+Ask searches across collections. Browse Trash separately. The list loads
+500 notes at a time. Click Load more notes to browse older titles.
 
 Once a note is open you can switch between three views:
 
@@ -239,6 +238,10 @@ The library folder is the folder that holds all of your material.
 To see where it is: Settings -> "Library Folder". The page shows the
 full path, space used, and free space on that drive.
 
+The standard Kavira-Data folder alongside the app can move with it.
+A separately configured library keeps its full path. If prompted, check
+the path, library ID and note count. Cancel if unsure.
+
 To move it somewhere else (for example from your computer to a portable
 drive):
 
@@ -252,8 +255,8 @@ Things to know about migration:
     until you confirm the new location works and remove it yourself.
   - The migration verifies file counts and contents before switching
     over.
-  - If anything fails midway it returns to the original location; your
-    material is not affected.
+  - On failure Kavira tries to return to the old folder. If rollback
+    cannot be verified, stop writing and keep both folders.
   - Do not close the program or unplug the drive while it runs.
 
 
@@ -283,9 +286,14 @@ Restore
     1) Create an empty folder to be your new library folder;
     2) Put notes, originals, assets, metadata and snapshots from the
        backup into it, and place library.json in the root of that folder;
-    3) Open Kavira -> Settings -> "Library Folder" and point it there;
-    4) On first start the index rebuilds automatically; after a short
-       wait, search and asking work again.
+    3) Keep the ZIP, save drafts and close other windows. For local
+       processing only, save offline settings before reopening the library.
+       Cloud embeddings can send text during indexing. Under Settings →
+       Library Folder, enter the full path containing notes and click
+       Open existing library.
+    4) Check the path, library ID and note count, then confirm. The two
+       libraries stay separate. Verify text, originals, collections and
+       search after indexing. Repeat to return to the old folder.
 
 
 13. Licensing and Activation

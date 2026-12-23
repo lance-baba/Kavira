@@ -755,6 +755,15 @@ class Gateway:
             meta.update(guard.as_dict())
         yield meta
 
+        codes = search_mod.identifiers(query)
+        if codes:
+            evidence_codes = search_mod.identifiers(" ".join(
+                f"{p.get('title', '')} {p.get('content', '')}" for p in result.parents))
+            if not codes.issubset(evidence_codes):
+                yield {"type": "delta", "content": "资料不足，未找到与所问编号完全匹配的证据。请核对编号或等待索引完成。"}
+                yield {"type": "done"}
+                return
+
         # ---- 被守卫拦截：走**受控回答**，绝不把问题交给 LLM 自由生成 ----
         # 引用帧已在上面下发，所以用户仍能看到 anchor / 冲突证据并自行核验。
         if guard is not None and not guard.allow_relation_claim:

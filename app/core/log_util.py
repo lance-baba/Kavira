@@ -135,7 +135,9 @@ def setup(level: str = "INFO") -> logging.Logger:
     logger.addHandler(console)
 
     # Library 优先 → App 内 logs/ 兜底 → 纯控制台。日志绝不允许阻断启动。
-    for target in (paths.LOG_FILE, _fallback_log_path()):
+    targets = (_fallback_log_path(),) if paths.startup_problem(paths.BASE_DIR) else (
+        paths.LOG_FILE, _fallback_log_path())
+    for target in targets:
         try:
             logger.addHandler(_open_file_handler(target))
             break

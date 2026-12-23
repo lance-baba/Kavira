@@ -6,9 +6,9 @@ exFAT 时间戳精度只有 2 秒，且等长编辑（把"买"改成"卖"）字�
   1. ``current_mtime > last_mtime + 2.0s``                → 时间明显后移，必须更新
   2. ``|Δt| <= 2.0s 且 file_size != last_size``           → 容差期内大小变化，必须更新
   3. ``|Δt| <= 2.0s 且 file_size == last_size``           → 比对前 4KB 快速哈希(XXH64/blake2b)
-                                                            哈希不同则更新，否则视作未变
+                                                            哈希不同或长文件时间变动则更新
 
-分支 1 与分支 3 共同封堵了「等长编辑 + 2 秒窗口边缘」的漏扫盲区。
+时间戳与大小都未变化时，前缀外的编辑仍需手动重建索引。
 """
 from __future__ import annotations
 
@@ -130,6 +130,8 @@ class NoteSyncer:
                 return True, "baseline-missing", cur_prefix
             if cur_prefix != last_prefix:
                 return True, "same-length-edit", cur_prefix
+            if delta != 0 and st.st_size > PREFIX_BYTES:
+                return True, "mtime-changed", cur_prefix
             return False, "unchanged", cur_prefix
 
         # 时间倒流（外部工具回写 / 时钟漂移）：保守重建
@@ -203,7 +205,7 @@ class NoteSyncer:
 
                 already = index_bg.fingerprint(self.db, p)
                 if already is not None:
-                    # DB 里的 (size, 前 4KB 哈希) 与磁盘一致 → 内容没变，只是内存基线
+                    # DB 里的 (mtime, size, 前 4KB 哈希) 与磁盘一致 → 内容没变，只是内存基线
                     # 落后（典型：刚剪藏/导入完，后台已经索引过）。补基线即可，不重嵌。
                     self._state[rel] = already
                     report["already"] += 1

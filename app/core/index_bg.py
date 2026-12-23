@@ -80,7 +80,7 @@ def _prefix_hash(p: Path, size: int = 4096) -> str:
 def fingerprint(db, abs_path) -> dict | None:
     """文件**已按当前内容索引过**时返回基线 ``{mtime,size,prefix}``，否则 ``None``。
 
-    判定与 ``NoteSyncer._decide`` 同源：大小一致 + 前 4KB 哈希一致 → 索引是最新的。
+    判定与 ``NoteSyncer._decide`` 同源：时间、大小与前 4KB 哈希均一致才跳过。
     调用方拿到基线后可直接写回自己的 ``_state``，省掉一次全量重嵌。
     """
     p = Path(abs_path)
@@ -100,6 +100,8 @@ def fingerprint(db, abs_path) -> dict | None:
         return None
     if int(row["file_size"] or 0) != int(st.st_size):
         return None
+    if row["mtime"] is None or float(row["mtime"]) != st.st_mtime:
+        return None  # 长文可能只改了前 4 KB 以外的等长内容
     stored = str(row["sha1"] or "")
     if not stored or stored != _prefix_hash(p):
         return None

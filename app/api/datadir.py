@@ -4,7 +4,7 @@
 整棵 ``data/`` 的复制与重新挂载；它和「笔记内容」完全不是一回事（``library.py`` 管的是
 后者），混在一起会让两边的失败语义互相污染。
 
-四个接口刻意**不受激活门禁限制** —— 换一个地方放资料是用户对自己数据的基本处置权，
+这些接口刻意**不受激活门禁限制** —— 换一个地方放资料是用户对自己数据的基本处置权，
 和 AI 问答 / 网页抓取这类「付费权益」无关。
 """
 from __future__ import annotations
@@ -30,7 +30,9 @@ def handle_get(h: "Handler", path: str) -> bool:
         return True
 
     if path == "/api/datadir/progress":
-        h._send_json({"code": 200, "data": dd_mod.progress_snapshot()})
+        snapshot = dd_mod.progress_snapshot()
+        snapshot["busy"] = snapshot["busy"] or h.server.switching_library
+        h._send_json({"code": 200, "data": snapshot})
         return True
 
     if path == "/api/datadir/export":
@@ -63,11 +65,25 @@ def handle_post(h: "Handler", path: str) -> bool:
                           "data": ck}, 400)
         return True
 
-    if path == "/api/datadir/migrate":
+    if path == "/api/datadir/inspect":
+        target = str((h._read_json() or {}).get("target") or "").strip()
+        result = dd_mod.inspect_existing(target)
+        if not result["ok"]:
+            h._send_json({"code": 400, "message": result["message"]}, 400)
+        else:
+            h._send_json({"code": 200, "data": result})
+        return True
+
+    if path in ("/api/datadir/migrate", "/api/datadir/open"):
         body = h._read_json() or {}
         target = str(body.get("target") or "").strip()
         if not target:
             h._send_json({"code": 400, "message": t("请填写目标目录")}, 400)
+            return True
+        opening = path == "/api/datadir/open"
+        identity = str(body.get("identity") or "")
+        if opening and not identity:
+            h._send_json({"code": 400, "message": t("请先核对资料库")}, 400)
             return True
         if dd_mod.is_busy():
             h._send_json({"code": 409, "message": t("已有迁移任务在进行中")}, 409)
@@ -80,9 +96,15 @@ def handle_post(h: "Handler", path: str) -> bool:
 
         def _migrate_worker() -> None:
             set_lang(lang)
-            dd_mod.migrate(target)
+            if opening:
+                dd_mod.open_existing(target, identity)
+            else:
+                dd_mod.migrate(target)
 
-        h.server.start_job("datadir-migrate", _migrate_worker)
-        h._send_json({"code": 202, "message": t("资料迁移任务已启动，请留意进度提示")})
+        if not h.server.start_library_job(_migrate_worker):
+            h._send_json({"code": 409, "message": t("其他任务正在运行，请稍后重试")}, 409)
+            return True
+        message = t("正在打开资料库…") if opening else t("资料迁移任务已启动，请留意进度提示")
+        h._send_json({"code": 202, "message": message})
         return True
     return False

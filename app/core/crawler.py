@@ -438,12 +438,43 @@ def save_markdown(
     if target_path is None:
         target = atomic_io.save_new(target, content)
     else:
-        atomic_io.atomic_write_text(target, content)
+        _update_web_note(target, url, content, html_text)
+        return target
 
     # 留存原始 HTML：让「原版预览」能用沙箱 iframe 还原网页原本的观感
     if html_text:
         save_original(target.stem, ".html", html_text.encode("utf-8", "replace"))
     return target
+
+
+def _update_web_note(target: Path, url: str, content: str, html_text: str) -> None:
+    """显式更新同一来源时，复用原预览。正文写失败时还原旧预览。"""
+    from . import index_bg
+
+    with index_bg.file_lock(target):
+        rel = paths.rel_to_data(target)
+        if (target.is_symlink() or target.parent != paths.NOTES_DIR
+                or _urls.normalize_url(source_url_of(rel)) != _urls.normalize_url(url)):
+            raise OSError(t("原笔记已更改，请另存为新版本"))
+        data = html_text.encode("utf-8", "replace")
+        if not data or len(data) > MAX_ORIGINAL_BYTES:
+            raise OSError(t("新网页无法保存预览，请另存为新版本"))
+        paths.ORIGINALS_DIR.mkdir(parents=True, exist_ok=True)
+        preview = file_guard.safe_join(paths.ORIGINALS_DIR, target.stem + ".html")
+        current = find_original(rel)
+        if (preview != paths.ORIGINALS_DIR / (target.stem + ".html")
+                or (current is not None and current != preview)):
+            raise OSError(t("原件路径不一致，请另存为新版本"))
+        previous = preview.read_bytes() if current else None
+        atomic_io.atomic_write_bytes(preview, data)
+        try:
+            atomic_io.atomic_write_text(target, content)
+        except OSError:
+            if previous is None:
+                preview.unlink()
+            else:
+                atomic_io.atomic_write_bytes(preview, previous)
+            raise
 
 
 def save_snapshot(url: str, html_text: str, when: datetime | None = None) -> Path:

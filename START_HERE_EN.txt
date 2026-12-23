@@ -63,10 +63,12 @@ Open the page and click the "Capture" tab at the top. Three ways in:
 
 Find Your Material
 ----------------------------------------------------------------
-Go back to the "Ask" tab and simply ask in plain language.
+Open Notes and type a keyword from the text. Click a result to read
+the original. Local search works before activation. For older notes,
+click Load more notes.
 
-Citations like [1] [2] appear in the answer. Click one to see exactly
-which document and which passage the sentence came from.
+After activation and model setup, use Ask. Click citations such as [1]
+to check the source passage.
 
 
 "AI Not Configured" Is Normal
@@ -79,9 +81,10 @@ normally -- nothing is broken. To enable it, open "Settings" and pick an
 installed local model, or choose a cloud API and fill in the endpoint and
 key provided by your vendor.
 
-Local search and local models run entirely on your own computer. Only
-after you actively configure a cloud AI will the content needed for an
-answer be sent to the AI provider you chose.
+Search in Notes processes your query locally. Cloud chat sends questions,
+conversation context and passages to your provider. Cloud embeddings
+can send text for indexing and queries from Ask. Save offline mode
+before importing or restoring if you want local processing only.
 
 
 Where Your Data Lives
@@ -91,19 +94,19 @@ The library folder follows wherever you installed the program:
     Installed to the default location  ->  Documents\Kavira-Data
     Installed to a USB drive / other   ->  Kavira-Data next to it
 
-On portable storage the program and your data live on the same drive, so
-unplugging the drive takes everything with you. (The exact path was
-printed on screen when installation finished.)
-
-Reinstalling, upgrading and uninstalling never delete your material.
-To relocate it: Settings -> "Library Folder". Existing material is copied
-in full and the old copy is kept until you remove it yourself.
+Check the path in Settings → Library Folder. If a drive is missing or
+multiple libraries are found, reconnect the drive and check the path,
+library ID and note count. Cancel if unsure. Move to an empty folder
+and keep the old folder until you verify the copy. Use safe exit and
+wait for Windows to eject the drive.
 
 
 Backup (if the drive is lost or fails)
 ----------------------------------------------------------------
 Settings -> "Data Management" -> "Export Library Backup". You get a zip
-file. Put it on cloud storage or another drive and you are backed up.
+file. Keep a copy on another secure drive. Extract to an empty folder.
+In Settings → Library Folder, enter the path containing notes and click
+Open existing library. Check text, originals and collections after indexing.
 
 Recovery steps are written in the readme file included inside the
 backup package.

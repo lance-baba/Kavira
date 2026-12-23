@@ -1498,6 +1498,14 @@ def _coverage_order(ranked: list[tuple[str, dict, dict, float]], k: int):
     return out
 
 
+# 采购、工程资料中的字母-数字编号。保留前导零和边界，避免短编号命中长编号。
+_CODE = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z]{1,16}-[0-9]{2,}(?![A-Za-z0-9-])")
+
+
+def identifiers(text: str) -> set[str]:
+    return {m.group().lower() for m in _CODE.finditer(text or "")}
+
+
 def hybrid_search(
     db: Database,
     embedder,
@@ -1540,6 +1548,16 @@ def hybrid_search(
     else:
         # 实词一个都不在语料里：**不早退** —— 向量照跑，但 Grounding 会全部拒绝
         lex_ids, tier_of, route = [], {}, "like"
+    codes = identifiers(query)
+    if codes:
+        # 先按完整编号补召回，避免通用词或同系列编号挤掉正确候选。
+        exact = []
+        for code in sorted(codes)[:12]:
+            ids = _fts_ids(db, [code], candidates)
+            if not ids:
+                ids = _like_search(db, [code], candidates)[0]
+            exact.extend(ids)
+        lex_ids = list(dict.fromkeys(exact + lex_ids))
     result.route = route
     result.coverage = (ana.question_type == "coverage")
     result.lex_terms = list(search_terms)
@@ -1564,6 +1582,7 @@ def hybrid_search(
     info = _load_chunk_info(db, list(fused))
     lex_set = set(lex_ids)
     doc_cache: dict[str, str] = {}
+    title_codes: dict[str, set[str]] = {}
     accepted: list[tuple[str, dict]] = []
     rejected: list[dict] = []
     hidden = collections.trash_ids()
@@ -1576,6 +1595,10 @@ def hybrid_search(
         if did and did not in doc_cache:
             ttl, rel, disp = _doc_row(db, did)
             doc_cache[did] = " ".join(x for x in (ttl, disp, rel) if x)
+            if codes:
+                title_codes[did] = identifiers(ttl)
+        if codes and codes.isdisjoint(identifiers(ci.get("content", "")) | title_codes.get(did, set())):
+            continue  # 不进入语义兜底、归因或模型上下文
         is_lex = cid in lex_set
         ok, reason = _is_grounded(ci, target_res, scope_res, sim, doc_cache.get(did, ""),
                                   is_lex=is_lex)
@@ -1785,6 +1808,10 @@ def hybrid_search(
             for i, (pid, acc, pr, score) in enumerate(ranked, start=1)
         ]
 
+    if codes:
+        # 章节扩展也不能把别的编号重新带回。
+        ranked = [item for item in ranked if not codes.isdisjoint(
+            identifiers(item[2]["content"]) | title_codes.get(item[2]["doc_id"], set()))]
     references: list[Reference] = []
     parents: list[dict] = []
     for idx, (pid, acc, pr, score) in enumerate(ranked, start=1):
@@ -1859,24 +1886,26 @@ def explain_retrieval(db: Database, embedder, query: str,
     return debug
 
 
-def rank_documents(db: Database, limit: int = 20) -> list[dict]:
-    """笔记列表（按索引时间倒序）。带 display_source（UX-1）；旧库退回无该列查询。"""
+def rank_documents(db: Database, limit: int = 20, offset: int = 0, path: str = "") -> list[dict]:
+    """笔记列表（按修改时间倒序，同一时间按 doc_id 分页）。带 display_source（UX-1）；旧库退回无该列查询。"""
+    clause = " WHERE d.rel_path = ?" if path else ""
     sql_join = (
-        """SELECT d.doc_id, d.rel_path, d.title, d.status, d.file_size, d.mtime,
+        f"""SELECT d.doc_id, d.rel_path, d.title, d.status, d.file_size, d.mtime,
                   COALESCE(m.display_source, '') AS display_source,
                   (SELECT COUNT(*) FROM chunks c WHERE c.doc_id = d.doc_id) AS chunks
              FROM documents d LEFT JOIN doc_meta m ON m.doc_id = d.doc_id
-            ORDER BY d.mtime DESC LIMIT ?"""
+            {clause} ORDER BY d.mtime DESC, d.doc_id LIMIT ? OFFSET ?"""
     )
     sql_plain = (
-        """SELECT d.doc_id, d.rel_path, d.title, d.status, d.file_size, d.mtime,
+        f"""SELECT d.doc_id, d.rel_path, d.title, d.status, d.file_size, d.mtime,
                   (SELECT COUNT(*) FROM chunks c WHERE c.doc_id = d.doc_id) AS chunks
-             FROM documents d ORDER BY d.mtime DESC LIMIT ?"""
+             FROM documents d {clause} ORDER BY d.mtime DESC, d.doc_id LIMIT ? OFFSET ?"""
     )
     for sql in (sql_join, sql_plain):
         try:
             out: list[dict] = []
-            for r in db.query(sql, (limit,)):
+            params = (path, limit, offset) if path else (limit, offset)
+            for r in db.query(sql, params):
                 d = dict(r)
                 if not d.get("display_source"):
                     d["display_source"] = d.get("title") or d.get("rel_path") or ""

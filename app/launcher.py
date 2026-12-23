@@ -179,6 +179,66 @@ def _banner(host: str, port: int, ctx_report: dict | None) -> str:
 
 
 # --------------------------------------------------------------------------
+def _choose_library(problem: str) -> bool:
+    """Windows 嵌入式 Python 不带 tkinter，调用系统文件夹选择器。取消不写入。"""
+    if os.name != "nt":
+        _notify(problem)
+        return False
+    import ctypes
+    from ctypes import wintypes
+    from app.core import datadir, log_util
+
+    class BrowseInfo(ctypes.Structure):
+        _fields_ = [("owner", wintypes.HWND), ("root", ctypes.c_void_p),
+                    ("display", wintypes.LPWSTR), ("title", wintypes.LPCWSTR),
+                    ("flags", wintypes.UINT), ("callback", ctypes.c_void_p),
+                    ("param", wintypes.LPARAM), ("image", ctypes.c_int)]
+
+    shell, user, ole = ctypes.windll.shell32, ctypes.windll.user32, ctypes.windll.ole32
+    if user.MessageBoxW(0, problem + "\n\n要选择已有资料库吗？取消会退出程序。", "Kavira", 0x134) != 6:
+        return False
+    shell.SHBrowseForFolderW.restype = ctypes.c_void_p
+    shell.SHBrowseForFolderW.argtypes = [ctypes.POINTER(BrowseInfo)]
+    shell.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    display = ctypes.create_unicode_buffer(260)
+    info = BrowseInfo()
+    info.display = ctypes.cast(display, wintypes.LPWSTR)
+    info.title = "请选择包含 notes 的 Kavira 资料库文件夹"
+    info.flags = 1  # BIF_RETURNONLYFSDIRS
+    folder = shell.SHBrowseForFolderW(ctypes.byref(info))
+    if not folder:
+        return False
+    try:
+        name = ctypes.create_unicode_buffer(260)
+        if not shell.SHGetPathFromIDListW(folder, name):
+            _notify("无法识别所选目录，未更改资料库。")
+            return False
+    finally:
+        ole.CoTaskMemFree(folder)
+    preview = datadir.inspect_existing(name.value, startup=True)
+    if not preview["ok"]:
+        _notify(preview["message"])
+        return False
+    msg = (f"打开 {preview['path']} ？\n笔记数：{preview['notes']}\n"
+           f"库标识：{preview['library_id'] or preview['identity'][:12]}\n"
+           "不合并原库。若已启用云端向量，重建索引时会发送资料正文。")
+    if user.MessageBoxW(0, msg, "Kavira", 0x124) != 6:
+        return False
+    if datadir.inspect_existing(name.value, startup=True).get("identity") != preview["identity"]:
+        _notify("资料库已变化，请重新选择。")
+        return False
+    try:
+        target = Path(preview["path"])
+        paths.write_library_marker(target)
+        paths.rebind(target)
+        log_util.retarget_log()
+    except OSError as exc:
+        _notify(f"资料库位置未保存：{exc}")
+        return False
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="Kavira", add_help=True)
     parser.add_argument("--host", default=None, help="监听地址（默认读 config.ini）")
@@ -190,6 +250,13 @@ def main(argv: list[str] | None = None) -> int:
         help="显式允许把本服务暴露到局域网（默认只监听回环，见 README 安全说明）",
     )
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
+
+    problem = paths.startup_problem(paths.BASE_DIR)
+    if problem:
+        if args.no_browser:
+            return _fatal(problem)
+        if not _choose_library(problem):
+            return 2
 
     # 让 ctrl-C 生效（即使被批处理脚本套了一层）
     try:

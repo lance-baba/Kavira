@@ -1,8 +1,4 @@
-r"""Kavira 路径解析 —— 全部基于安装根目录的相对解析，杜绝绝对盘符绑定。
-
-U 盘盘符在不同机器上会变化（E:\ F:\ G:\ ...），因此任何路径都不得落盘为绝对路径。
-所有路径一律由本模块以 ``__file__`` 为锚点动态推导。
-"""
+"""随程序移动的标准资料库相对安装目录定位，独立资料库保留绝对路径。"""
 from __future__ import annotations
 
 import sys
@@ -27,32 +23,51 @@ BASE_DIR: Path = _detect_base_dir()
 #: 此前 Core **只认环境变量**，导致「应用自己在设置页改资料目录」无处落盘 ——
 #: 入口批处理不在（直接跑 launcher / 托盘拉起）时，Library 就悄悄退回 App 内的 data/。
 LIBRARY_MARKER_NAME = "library_path.txt"
+PORTABLE_LIBRARY = "../Kavira-Data"
 
 APP_DIR: Path = BASE_DIR / "app"
 CORE_DIR: Path = APP_DIR / "core"
 WEB_DIR: Path = APP_DIR / "web"
 VENDOR_DIR: Path = WEB_DIR / "vendor"
 
-def read_library_marker(base: Path | None = None) -> Path | None:
-    """读取 BASE_DIR 下的 Library 位置标记。文件名/位置与安装器一致。
 
-    安装态由安装器写入、设置页「更换资料目录」改写；解析不到（文件缺失 / 内容为空 /
-    不是绝对路径）一律返回 None 由调用方回退，绝不让一个坏 marker 顶掉默认行为。
-    """
-    marker = (base or BASE_DIR) / LIBRARY_MARKER_NAME
-    if not marker.is_file():
-        return None
+def read_library_marker(base: Path | None = None) -> Path | None:
+    """保留旧绝对路径。相对路径只允许安装器写入的同盘兄弟目录。"""
+    base = base or BASE_DIR
     try:
-        text = marker.read_text(encoding="utf-8").strip()
+        text = (base / LIBRARY_MARKER_NAME).read_text(encoding="utf-8-sig").strip()
+        if text == PORTABLE_LIBRARY:
+            return base.parent / "Kavira-Data"
+        path = Path(text)
+        if path.is_absolute() and "\x00" not in text:
+            return path
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def startup_problem(base: Path) -> str:
+    """只读检查。日志初始化也会建目录，因此必须在首次打开日志之前判断。"""
+    if os.environ.get("KAVIRA_LIBRARY", "").strip():
+        return ""  # 用户显式指定的库优先于安装标记
+    marker = base / LIBRARY_MARKER_NAME
+    try:
+        marker.stat()
+    except FileNotFoundError:
+        if (base / "start-windows.bat").is_file() and (base / "runtime/pythonw.exe").is_file():
+            return "安装目录缺少资料库位置记录，请重新选择已有资料库。"
+        return ""
     except OSError:
-        return None
-    if not text:
-        return None
-    try:
-        p = Path(text)
-    except (ValueError, TypeError):
-        return None
-    return p if p.is_absolute() else None
+        return f"无法读取资料库位置记录：{marker}"
+    marked = read_library_marker(base)
+    if marked is None:
+        return f"资料库位置记录无效：{marker}"
+    sibling = base.parent / "Kavira-Data"
+    if not marked.is_dir():
+        return f"未找到原资料库：{marked}\n请连接原设备或选择已有资料库。"
+    if marked != sibling and marked.name.lower() == sibling.name.lower() and sibling.is_dir():
+        return f"发现两个可能的资料库，请核对后选择。\n原位置：{marked}\n随行位置：{sibling}"
+    return ""
 
 
 def _detect_data_dir(base: Path) -> Path:
@@ -62,11 +77,7 @@ def _detect_data_dir(base: Path) -> Path:
     指到任意位置（另一块盘 / 另一台电脑），程序目录即使整个删除，
     资料库仍可被新程序接管。默认值保持向后兼容（不强行搬目录）。
 
-    为什么要在环境变量之后补一层 marker（2026-10-02）：
-      入口批处理会把自己注入的环境变量传给子进程，所以「从 .bat 启动」一路没问题；
-      但直接跑 ``launcher.py`` / 被其它进程拉起时环境变量不在，Library 会**静默退回
-      App 内的 data/** —— 用户在设置页指定的目录形同失效（表现为资料「消失」）。
-      marker 是**落盘的**真实约定，能让任何入口都找到同一个 Library。
+    Windows 启动脚本不再注入 marker，所有入口都从这里读取同一条位置记录。
     """
     env = (os.environ.get("KAVIRA_LIBRARY") or "").strip()
     if env:
@@ -236,15 +247,13 @@ def write_library_marker(target: Path, base: Path | None = None) -> Path:
     否则会出现「数据搬走了、下次启动还读旧目录」的错位。
     """
     marker = (base or BASE_DIR) / LIBRARY_MARKER_NAME
-    text = str(Path(target).resolve())
-    try:
-        from .atomic_io import atomic_write_text  # noqa: PLC0415 - 避免循环导入
+    from .atomic_io import atomic_write_text
 
-        atomic_write_text(marker, text + "\n")
-    except Exception:  # noqa: BLE001 - atomic_io 不可用时退回普通写
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(text + "\n", encoding="utf-8")
-    os.environ["KAVIRA_LIBRARY"] = text   # 同进程内的重启动作也要读到新位置
+    base = base or BASE_DIR
+    resolved = Path(target).resolve()
+    text = PORTABLE_LIBRARY if resolved == base.parent / "Kavira-Data" else str(resolved)
+    atomic_write_text(marker, text + "\n")
+    os.environ["KAVIRA_LIBRARY"] = str(resolved)
     return marker
 
 

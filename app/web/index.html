@@ -52,8 +52,8 @@
           <textarea id="chatInput" class="grow" placeholder="向你的知识库提问…  (Enter 发送 / Shift+Enter 换行)" data-i18n-placeholder="向你的知识库提问…  (Enter 发送 / Shift+Enter 换行)"></textarea>
           <button class="btn primary" id="btnSend" data-i18n="发送">发送</button>
         </div>
-        <div class="hint" id="chatGate" hidden style="margin-top:8px;color:#b45309" data-i18n="问答需激活后使用 —— 到「设置 → 产品授权」激活；笔记浏览与本地搜索不受限制。">
-          问答需激活后使用 —— 到「设置 → 产品授权」激活；笔记浏览与本地搜索不受限制。
+        <div class="hint" id="chatGate" hidden style="margin-top:8px;color:#b45309" data-i18n="到「笔记」页可免费搜索正文。使用问答请先到「设置 → 产品授权」激活。">
+          到「笔记」页可免费搜索正文。使用问答请先到「设置 → 产品授权」激活。
         </div>
       </div>
     </section>
@@ -117,11 +117,12 @@
       <div class="split">
         <div class="card">
           <h3><span data-i18n="已索引文档">已索引文档</span> <span class="pill" id="docCount">0</span></h3>
-          <input type="text" id="noteFilter" placeholder="过滤标题 / 路径…" data-i18n-placeholder="过滤标题 / 路径…" style="margin-bottom:9px">
+          <input type="text" id="noteFilter" placeholder="搜正文、标题或路径…" data-i18n-placeholder="搜正文、标题或路径…" style="margin-bottom:9px">
           <select id="noteCollectionFilter" title="按分类筛选（只筛选列表，不影响搜索 / 问答）" data-i18n-title="按分类筛选（只筛选列表，不影响搜索 / 问答）" style="margin-bottom:9px">
             <option value="" data-i18n="全部分类">全部分类</option>
           </select>
           <div class="list" id="noteList"></div>
+          <button type="button" class="btn" hidden id="btnMoreNotes" data-i18n="加载更多笔记">加载更多笔记</button>
         </div>
         <div class="card">
           <div class="row" style="justify-content:space-between;gap:10px;margin-bottom:9px">
@@ -173,11 +174,12 @@
               <input type="text" id="ddTarget" class="grow" placeholder="例如：E:\Kavira-Data" data-i18n-placeholder="例如：E:\Kavira-Data">
               <button type="button" class="btn" id="btnDdCheck" data-i18n="检查一下">检查一下</button>
             </div>
-            <span class="tip" data-i18n-html="填一个<b>空文件夹</b>的完整路径。已有资料的目录会被拒绝 —— 不会为了腾地方删里面的东西。">填一个<b>空文件夹</b>的完整路径。已有资料的目录会被拒绝 —— 不会为了腾地方删里面的东西。</span>
+            <span class="tip" data-i18n="迁移请先检查空目录。恢复备份时先解压到新目录，填写包含 notes 的资料库路径，再点「打开已有资料库」。">迁移请先检查空目录。恢复备份时先解压到新目录，填写包含 notes 的资料库路径，再点「打开已有资料库」。</span>
           </div>
           <div id="ddResult" class="hint" style="margin-top:-2px;line-height:1.6"></div>
           <div class="row" style="margin-top:8px">
             <button type="button" class="btn primary" id="btnDdMigrate" disabled data-i18n="开始迁移">开始迁移</button>
+            <button type="button" class="btn" id="btnDdOpen" data-i18n="打开已有资料库">打开已有资料库</button>
           </div>
           <div id="ddProgress" hidden style="margin-top:10px">
             <div style="height:6px;background:var(--line);border-radius:99px;overflow:hidden">

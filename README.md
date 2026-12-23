@@ -66,10 +66,10 @@ installer\install.bat
 > **发布包体积**：核心运行时含自包含 Python 解释器与全部依赖。
 > 最重的一项 `babel`（32MB）来自 `trafilatura` 依赖链上游的 `courlan` ——
 > 它在 import 期就硬引用 `babel.Locale`，实测移除即崩，无法裁剪。
-> 本地语义检索（`onnxruntime` + `tokenizers`）已是**标准能力**，随包分发；
-> 嵌入模型 `bge-small-zh-v1.5` INT8 约 **23.3MB**（选型依据见
-> `docs/EMBEDDING_ARTIFACT_SELECTION.md`）。
-> 缺任何一种嵌入能力时，按 `local_onnx → ollama → api → 纯 FTS5` 逐级降级，不影响启动。
+> 当前构建的本地语义检索使用 onnxruntime 和 tokenizers。模型清单
+> [default.json](resources/embedding/default.json) 指定 multilingual-e5-small-int8，
+> 384 维，模型文件约 113 MiB，不含分词器和运行时。核对实际发布介质中的
+> artifact.json 和运行详情，确认本机加载的模型。生成式问答需要另配对话模型。
 
 > **运行测试**：`runtime/python-3.11-embed/python.exe tests/test_suite.py`
 > 末行输出机器可读的 `TOTAL=… PASS=… SKIP=… FAIL=…`（数量会随网络环境浮动，
@@ -246,7 +246,7 @@ embedding_dim = 512
 | :--- | :--- | :--- |
 | **Level 1 基础知识库** | 启动 / 导入 / 查看 / FTS 检索 / 返回引用 | **无任何 AI 依赖** |
 | **Level 2 本地语义检索** | 向量召回（`local_onnx` → `ollama` → `api` 逐级降级） | 嵌入源可用；不可用则退化为纯 FTS5 |
-| | `local_onnx` 用随包 **bge-small-zh-v1.5 INT8**（约 23.3MB，标准能力、开箱可用、不联网） | `onnxruntime` + `tokenizers` + `resources/embedding/` |
+| | `local_onnx` 按清单加载 **multilingual-e5-small-int8**（模型文件约 113 MiB） | `onnxruntime` + `tokenizers` + `resources/embedding/` |
 | **Level 3 生成式对话** | 自然语言总结回答 | **你选择的**本地 Ollama 模型，或已配置的云端 API |
 
 **对话模型没有默认值。** 程序不会替你预设、也不会自动挑第一个本机模型 ——

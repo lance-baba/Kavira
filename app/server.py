@@ -50,7 +50,12 @@ class Handler(BaseHTTPRequestHandler):
     # 基础工具
     # ------------------------------------------------------------------
     def log_message(self, fmt, *args):  # noqa: A003 - 覆盖 stdlib 签名
-        log.debug("HTTP %s - %s", self.address_string(), fmt % args)
+        # 搜索按输入触发，调试日志也不应保留逐字输入的查询和路径参数。
+        line = fmt % args
+        path = getattr(self, "path", "")
+        if "?" in path:
+            line = line.replace(path, path.split("?", 1)[0])
+        log.debug("HTTP %s - %s", self.address_string(), line)
 
     def _send_json(self, payload, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
@@ -332,8 +337,10 @@ class Handler(BaseHTTPRequestHandler):
         set_lang(self.headers.get("X-Kavira-Lang"))
         if not self._guard():
             return
-        if not self.server.begin_operation():
-            self._send_json({"code": 503, "message": t("正在退出，请勿拔盘")}, 503)
+        if not self.server.begin_operation(progress=self._path_only() == "/api/datadir/progress"):
+            self.close_connection = True
+            msg = t("正在切换资料库，请稍后重试") if self.server.switching_library else t("正在退出，请勿拔盘")
+            self._send_json({"code": 503, "message": msg}, 503)
             return
         try:
             self._route_get()
@@ -347,7 +354,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return
         if not self.server.begin_operation():
-            self._send_json({"code": 503, "message": t("正在退出，请勿拔盘")}, 503)
+            self.close_connection = True
+            msg = t("正在切换资料库，请稍后重试") if self.server.switching_library else t("正在退出，请勿拔盘")
+            self._send_json({"code": 503, "message": msg}, 503)
             return
         try:
             self._route_post()
@@ -492,10 +501,27 @@ class Server(ThreadingHTTPServer):
         self._gate = threading.Condition()
         self._active = 0
         self._closing = False
+        self.switching_library = False
 
-    def begin_operation(self) -> bool:
+    def start_library_job(self, target) -> bool:
+        """换库独占，避免已接收的保存请求跨越关闭、重绑和重开三个步骤。"""
+        def run():
+            try:
+                target()
+            finally:
+                with self._gate:
+                    self.switching_library = False
+
         with self._gate:
-            if self._closing:
+            if self._closing or self.switching_library or self._active != 1:
+                return False
+            self.start_job("datadir-switch", run)
+            self.switching_library = True
+            return True
+
+    def begin_operation(self, *, progress=False) -> bool:
+        with self._gate:
+            if self._closing or (self.switching_library and not progress):
                 return False
             self._active += 1
             return True

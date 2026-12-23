@@ -25,7 +25,11 @@ if TYPE_CHECKING:
 
 def list_notes(h: "Handler", q: dict) -> None:
     limit = int((q.get("limit") or ["200"])[0])
-    h._send_json({"code": 200, "data": search_mod.rank_documents(h.ctx.db, limit=limit)})
+    offset = max(0, int((q.get("offset") or ["0"])[0]))
+    path = (q.get("path") or [""])[0]
+    limit = max(1, min(limit, 1000))
+    rows = search_mod.rank_documents(h.ctx.db, limit=limit + 1, offset=offset, path=path)
+    h._send_json({"code": 200, "data": rows[:limit], "has_more": len(rows) > limit})
 
 
 def note_content(h: "Handler", rel: str) -> None:

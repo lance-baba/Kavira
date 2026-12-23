@@ -16,7 +16,11 @@ if TYPE_CHECKING:
 def search(h: "Handler", q: dict) -> None:
     query = (q.get("q") or [""])[0]
     top_k = int((q.get("top_k") or ["5"])[0])
-    res = search_mod.hybrid_search(h.ctx.db, h.ctx.embedder, query, top_k_parents=top_k)
+    model = h.ctx.embedder
+    # 输入中的本地搜索不应向云端向量服务发送片段或查询词。
+    if (q.get("local_only") or [""])[0] == "1" and getattr(model, "source", "") == "api":
+        model = None
+    res = search_mod.hybrid_search(h.ctx.db, model, query, top_k_parents=max(1, min(top_k, 50)))
     h._send_json(
         {
             "code": 200,
