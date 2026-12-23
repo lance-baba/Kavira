@@ -383,7 +383,7 @@ def _windows_ui():
 def _browse_target(folder):
     if _looks_like_kavira_app(folder):
         return folder
-    if folder == Path(folder.anchor) or any(folder.iterdir()):
+    if folder == Path(folder.anchor) or folder.parent == Path(folder.anchor) or any(folder.iterdir()):
         return folder / APP_DIRNAME if folder.name.lower() == "kavira" else folder / "Kavira" / APP_DIRNAME
     return folder
 
@@ -1017,8 +1017,7 @@ def install(release_root: Path, app_target: Path, library_target: Path,
            desktop_dir: Path | None = None, offer: bool = False) -> int:
     release_root = Path(release_root)
     # 0) 介质完整性 —— 必须在任何写操作之前（否则可能出现「坏文件 + 半覆盖 App」）
-    if (release_root / "payload/local-ai").is_dir():
-        print("[install] 正在校验安装包及模型，请稍候…", flush=True)
+    print("[install] 正在校验安装包，请稍候…", flush=True)
     check = verify_release(release_root)
     if not check.ok:
         fail_media(check.failures)
@@ -1040,6 +1039,7 @@ def install(release_root: Path, app_target: Path, library_target: Path,
     had_old = app_target.exists()
     try:
         # 1) staging
+        print("[install] 正在复制程序文件…", flush=True)
         _copy_to_staging(payload, staging)
         if had_old:
             _retain_settings(app_target, staging)
@@ -1060,6 +1060,7 @@ def install(release_root: Path, app_target: Path, library_target: Path,
 
         # 4) 安装后 smoke（可选）
         if smoke:
+            print("[install] 正在验证启动，请勿关闭窗口…", flush=True)
             rc = _post_install_smoke(app_target, library_target, port)
             if rc != 0:
                 raise RuntimeError(T(f"启动验证失败（代码 {rc}），请检查运行库、端口和安装目录权限。",
@@ -1079,6 +1080,7 @@ def install(release_root: Path, app_target: Path, library_target: Path,
         print(f"[install] {T('资料目录：', 'Library folder: ')}{library_target} {_lib_note}")
         # 5.5) 桌面快捷方式（P0-2）：swap 已成功才调用 → 只指正式 App；
         #      失败仅提示手动启动路径，绝不影响安装结果。
+        print("[install] 正在创建桌面快捷方式…", flush=True)
         linked = create_desktop_shortcut(app_target, desktop_dir=desktop_dir)
         # 5.6) 用户级安装记录：记住真实 App / Library 位置，供重装/卸载/诊断反查。
         #      自定义安装目录时尤其关键 —— 卸载不得再假定默认目录。
