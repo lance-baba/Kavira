@@ -29,6 +29,7 @@ RUNTIME_DIR(BASE_DIR/runtime) 零改动即可工作。
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime
 import http.client
@@ -267,14 +268,6 @@ def _read_state() -> dict | None:
         return None
 
 
-def _clear_state() -> None:
-    """清除安装记录（卸载时调用；记录不存在或删除失败都不阻断卸载）。"""
-    try:
-        _state_file().unlink()
-    except OSError:
-        pass
-
-
 def _state_app_target() -> Path | None:
     """从安装记录读回真实 App 目录（供重装 / 启动 / 诊断复用）。"""
     state = _read_state()
@@ -309,6 +302,10 @@ def _looks_like_kavira_app(p: Path) -> bool:
             or (p / "runtime" / "python.exe").is_file())
 
 
+def _volume_missing(p: Path) -> bool:
+    return bool(p.anchor and not Path(p.anchor).is_dir())
+
+
 def _validate_app_target(path: Path, release_root: Path | None = None) -> str | None:
     """校验自定义 App 安装目录。合法返回 ``None``，否则返回**人话**错误描述。
 
@@ -322,6 +319,10 @@ def _validate_app_target(path: Path, release_root: Path | None = None) -> str | 
         p = Path(path).expanduser().resolve()
     except Exception as e:
         return f"路径无法解析（{e}）"
+    if p == Path(p.anchor):
+        return "请选择盘符下的独立程序目录"
+    if _volume_missing(p):
+        return f"盘符不可用，请重新接入设备或改选本机目录：{p.anchor}"
     if p.is_file():
         return "目标是一个文件，不是目录"
     # 不能装进发布介质（解压目录 / payload）内 —— 否则卸载会把源一起删掉
@@ -344,16 +345,15 @@ def _validate_app_target(path: Path, release_root: Path | None = None) -> str | 
     parent = p.parent
     try:
         parent.mkdir(parents=True, exist_ok=True)
-        probe = parent / ".kavira_writable_probe"
-        probe.write_text("x", encoding="utf-8")
-        probe.unlink()
+        with tempfile.NamedTemporaryFile(dir=parent):
+            pass
     except Exception as e:
         return f"父目录不可写（{e}）"
     # 已存在目录：只允许是 Kavira App（reinstall）；否则拒绝（绝不删未知文件腾位置）
-    if p.exists() and not _looks_like_kavira_app(p):
+    if p.is_dir() and any(p.iterdir()) and not _looks_like_kavira_app(p):
         return (f"目录已存在且里面有其它文件：{p}\n"
                 "        为避免误删你的文件，安装器不会覆盖它。\n"
-                "        请换一个**尚不存在或为空**的目录，例如 D:\\Apps\\Kavira-2")
+                "        请换一个**尚不存在或为空**的目录")
     return None
 
 
@@ -390,18 +390,22 @@ def _resolve_app_target(explicit: str | None, *, interactive: bool,
 
     # 无显式目标时，**优先沿用安装记录里的真实位置** —— 这样双击 install.bat 重装
     # 会原地事务升级（而不是又装一份到默认目录），符合「重装使用真实安装路径」。
-    default = _state_app_target() or _default_app_target()
+    prior = _state_app_target()
+    if interactive and prior and _volume_missing(prior):
+        print(f"上次的程序盘不可用：{prior}。下面显示的是本机建议位置。")
+        prior = None
+    default = prior or _default_app_target()
     if not (interactive and sys.stdin is not None and sys.stdin.isatty()):
         return default
 
     print("Kavira 安装程序\n")
     print(f"程序将安装到（默认）：\n  {default}\n")
     for _ in range(3):
-        print("直接回车 = 使用上面的默认位置；或输入其它安装目录（例如 D:\\Apps\\Kavira）：")
+        print("直接回车 = 使用上面的默认位置；或输入其它安装目录：")
         try:
             ans = input("> ")
         except EOFError:
-            return default                    # 拿不到输入（非交互）→ 默认，不阻断
+            fail("安装输入已关闭，未继续安装。", rc=130)
         except KeyboardInterrupt:
             fail("已取消安装。", rc=130)
         ans = _normalize_user_path(ans)
@@ -517,7 +521,7 @@ def _write_launcher(app_dir: Path, library_target: Path) -> None:
         "start \"\" runtime\\pythonw.exe app\\launcher.py %*",
         "",
     ]
-    (app_dir / LAUNCHER_NAME).write_text("\r\n".join(lines), encoding="utf-8")
+    (app_dir / LAUNCHER_NAME).write_bytes("\r\n".join(lines).encode("utf-8"))
 
 
 def _verify_staging(staging: Path) -> None:
@@ -657,9 +661,53 @@ def _verify_launch(app_target: Path, port: int, env: dict[str, str]) -> int:
 SHORTCUT_NAME = "Kavira.lnk"
 
 
-def _psq(s: str) -> str:
-    """PowerShell 单引号字符串转义。"""
-    return "'" + str(s).replace("'", "''") + "'"
+@contextlib.contextmanager
+def _shell_link():
+    """Use Windows Shell directly, independent of PATH, PowerShell and WScript policy."""
+    ole = ctypes.OleDLL("ole32")
+    ole.CoInitializeEx(None, 2)
+    link, persist = ctypes.c_void_p(), ctypes.c_void_p()
+
+    def method(obj, slot, *types):
+        table = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *types)(table[slot])
+
+    try:
+        clsid = GUID("00021401-0000-0000-C000-000000000046")
+        iid = GUID("000214F9-0000-0000-C000-000000000046")  # IShellLinkW
+        file_iid = GUID("0000010b-0000-0000-C000-000000000046")  # IPersistFile
+        ole.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(link))
+        method(link, 0, ctypes.c_void_p, ctypes.c_void_p)(
+            link, ctypes.byref(file_iid), ctypes.byref(persist))
+        yield method, link, persist
+    finally:
+        for obj in (persist, link):
+            if obj.value:
+                method(obj, 2)(obj)  # IUnknown.Release
+        ctypes.WinDLL("ole32").CoUninitialize()
+
+
+def _link_target(path: Path) -> Path:
+    with _shell_link() as (method, link, persist):
+        method(persist, 5, ctypes.c_wchar_p, ctypes.c_uint)(persist, str(path), 0)  # Load
+        buf = ctypes.create_unicode_buffer(32768)
+        method(link, 3, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)(
+            link, buf, len(buf), None, 4)  # GetPath, SLGP_RAWPATH
+        if not buf.value:
+            raise OSError("无法读取快捷方式目标")
+        return Path(os.path.expandvars(buf.value)).resolve()
+
+
+def _save_link(path: Path, target: Path):
+    with _shell_link() as (method, link, persist):
+        string = ctypes.c_wchar_p
+        method(link, 20, string)(link, str(target))  # SetPath
+        method(link, 9, string)(link, str(target.parent))  # SetWorkingDirectory
+        method(link, 15, ctypes.c_int)(link, 7)  # SW_SHOWMINNOACTIVE
+        icon = target.parent / "Kavira.ico"
+        if icon.is_file():
+            method(link, 17, string, ctypes.c_int)(link, str(icon), 0)
+        method(persist, 6, string, ctypes.c_int)(persist, str(path), 1)  # Save
 
 
 def create_desktop_shortcut(app_target: Path,
@@ -667,7 +715,7 @@ def create_desktop_shortcut(app_target: Path,
     """在桌面创建 Kavira.lnk → 正式 App 的 start-windows.bat（Pilot P0-2）。
 
     设计约束：
-      - 复用同一 lnk 文件（WScript.Shell 同名覆盖），重装绝不产生 (1)(2) 副本；
+      - 复用同一 lnk 文件（验证后原子替换），重装绝不产生 (1)(2) 副本；
       - 只允许在 App swap **成功之后**调用 → 永远指向正式安装目录，
         绝不指向 staging / backup 临时目录；
       - 任何失败都**不算安装失败**：返回 False 并打印手动启动路径（非 BLOCKER）。
@@ -681,22 +729,15 @@ def create_desktop_shortcut(app_target: Path,
         desktop = Path(desktop_dir) if desktop_dir else _desktop_dir()
         desktop.mkdir(parents=True, exist_ok=True)
         lnk = desktop / SHORTCUT_NAME
-        ico = Path(app_target) / "Kavira.ico"
-        icon_line = ("$s.IconLocation=" + _psq(str(ico) + ",0") + ";") if ico.is_file() else ""
-        ps = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
-              "$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
-              + _psq(lnk) + ");"
-              "$s.TargetPath=" + _psq(target) + ";"
-              "$s.WorkingDirectory=" + _psq(app_target) + ";"
-              "$s.WindowStyle=7;"        # 最小化启动 → 减少批处理窗口闪现
-              + icon_line                # 自定义图标（金色书卷）
-              + "$s.Description='Kavira';$s.Save()")
-        r = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-            capture_output=True, timeout=60,
-            encoding="utf-8", errors="replace")
-        if r.returncode != 0 or not lnk.is_file():
-            raise RuntimeError((r.stderr or r.stdout).strip() or "lnk 未生成")
+        # Verify a fresh link before replacing a previous shortcut.
+        with tempfile.TemporaryDirectory(dir=desktop, prefix=".kavira-") as folder:
+            tmp = Path(folder) / SHORTCUT_NAME
+            _save_link(tmp, target)
+            if _link_target(tmp) != target.resolve():
+                raise OSError("快捷方式指向错误")
+            os.replace(tmp, lnk)
+        if _link_target(lnk) != target.resolve():
+            raise OSError("无法确认桌面快捷方式")
         print(f"[install] {T('已创建桌面快捷方式：', 'Desktop shortcut created: ')}{lnk}")
         return True
     except Exception as e:
@@ -769,12 +810,12 @@ def _prompt_menu(app_target: Path, library_target: Path) -> int:
     print("请选择：\n")
     print("  [1] 仅卸载程序，保留我的资料（推荐）")
     print("  [2] 卸载程序，并永久删除全部 Kavira 资料\n")
-    print("默认：1")
+    print("  [0] 取消卸载")
     try:
-        ans = input("选择（1/2，直接回车 = 1）：").strip()
+        ans = input("选择（1/2/0，直接回车 = 1）：").strip()
     except (EOFError, KeyboardInterrupt):
-        ans = ""
-    return 2 if ans == "2" else 1
+        return 0
+    return {"": 1, "1": 1, "2": 2}.get(ans, 0)
 
 
 def _prompt_delete_confirm(library_target: Path) -> bool:
@@ -840,6 +881,25 @@ def uninstall(*, app_target_cli: Path | None = None,
     lib_exists = library_target.exists()
     lnk_exists = lnk.exists()
 
+    if _volume_missing(app_target):
+        print(f"程序所在的盘不可用，请先接入设备后重试：{app_target}")
+        return 2
+    if app_exists and (not _looks_like_kavira_app(app_target)
+                       or library_target.resolve().is_relative_to(app_target.resolve())):
+        print(f"无法安全识别程序和资料目录，请核对后重试：{app_target}")
+        return 2
+    if lnk_exists and sys.platform == "win32":
+        try:
+            dest = _link_target(lnk)
+        except OSError as exc:
+            print(f"无法确认快捷方式指向，请先核对 {lnk}：{exc}")
+            return 2
+        if dest != (app_target / LAUNCHER_NAME).resolve():
+            print(f"快捷方式指向另一处，已保留：{dest}")
+            if not app_exists:
+                return 2
+            lnk_exists = False
+
     if not (app_exists or lib_exists or lnk_exists):
         print(f"[uninstall] {T('未发现已安装的 Kavira，无需卸载。', 'No Kavira installation found; nothing to uninstall.')}")
         return 0
@@ -851,7 +911,9 @@ def uninstall(*, app_target_cli: Path | None = None,
         mode = "thorough" if _prompt_delete_confirm(library_target) else "cancel"
     else:
         choice = _prompt_menu(app_target, library_target)
-        if choice == 2:
+        if choice == 0:
+            mode = "cancel"
+        elif choice == 2:
             mode = "thorough" if _prompt_delete_confirm(library_target) else "cancel"
         else:
             mode = "keep"
@@ -860,26 +922,39 @@ def uninstall(*, app_target_cli: Path | None = None,
         print(f"[uninstall] {T('已取消，未做任何改动。', 'Cancelled; nothing was changed.')}")
         return 0
 
-    # --- 执行 ---
-    if app_exists:
-        _rmtree(app_target)
-        print(f"[uninstall] {T('已删除程序：', 'Application removed: ')}{app_target}")
-    if lnk_exists:
-        try:
+    # Keep the record on failure so a retry can locate the same installation.
+    try:
+        if app_exists:
+            # Move the whole program first. A busy installation should remain intact.
+            pending = app_target.with_name(app_target.name + ".uninstalling")
+            if pending.exists():
+                raise OSError(f"请先核对上次未清理的目录：{pending}")
+            app_target.rename(pending)
+            try:
+                shutil.rmtree(pending)
+                if pending.exists():
+                    raise OSError(f"目录仍有文件：{pending}")
+            except OSError:
+                if pending.exists() and not app_target.exists():
+                    pending.rename(app_target)
+                raise
+            print(f"[uninstall] {T('已删除程序：', 'Application removed: ')}{app_target}")
+        if lnk_exists:
             lnk.unlink()
             print(f"[uninstall] {T('已删除快捷方式：', 'Shortcut removed: ')}{lnk}")
-        except OSError as e:
-            print(f"[uninstall] {T('快捷方式删除失败（不影响其余）：', 'Failed to remove shortcut (nothing else affected): ')}{e}", file=sys.stderr)
-
-    if mode == "thorough":
-        if lib_exists:
-            _rmtree(library_target)
+        if mode == "thorough" and lib_exists:
+            shutil.rmtree(library_target)
             print(f"[uninstall] {T('已删除资料库：', 'Library removed: ')}{library_target}")
-        _clear_state()
+        if _state_app_target() == app_target:
+            _state_file().unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"卸载未完成。请安全退出 Kavira，关闭占用文件的窗口后重试。"
+              f"\n程序目录：{app_target}\n详情：{exc}", file=sys.stderr)
+        return 3
+    if mode == "thorough":
         print(f"[uninstall] {T('已彻底卸载，并清除 Kavira 安装记录。', 'Fully uninstalled; Kavira install record cleared.')}")
     else:
         # 保留资料：清除安装记录（App 已不存在），资料库原样保留
-        _clear_state()
         print(f"[uninstall] {T('程序已卸载。', 'Application uninstalled.')}\n")
         print("你的资料仍保存在：")
         print(f"  {library_target}\n")
@@ -889,7 +964,7 @@ def uninstall(*, app_target_cli: Path | None = None,
 
 def install(release_root: Path, app_target: Path, library_target: Path,
            launch: bool = False, port: int = 28988, smoke: bool = False,
-           desktop_dir: Path | None = None) -> int:
+           desktop_dir: Path | None = None, offer: bool = False) -> int:
     release_root = Path(release_root)
     # 0) 介质完整性 —— 必须在任何写操作之前（否则可能出现「坏文件 + 半覆盖 App」）
     if (release_root / "payload/local-ai").is_dir():
@@ -902,12 +977,15 @@ def install(release_root: Path, app_target: Path, library_target: Path,
 
     payload = release_root / "payload"
     validate_payload(payload)
-    ensure_library(library_target)  # 不碰已有 Library
-
     staging = _staging_dir(app_target)
     backup = _backup_dir(app_target)
-    _rmtree(staging)
-    _rmtree(backup)
+    for folder in (app_target, staging, backup):
+        if library_target.resolve().is_relative_to(folder.resolve()):
+            fail(f"资料库不能位于程序或临时目录内，请另选程序目录：{library_target}")
+    for leftover in (staging, backup):
+        if leftover.exists():
+            fail(f"发现上次安装的临时目录，请先核对并备份后改名，再重新安装：{leftover}")
+    ensure_library(library_target)
 
     had_old = app_target.exists()
     try:
@@ -939,6 +1017,8 @@ def install(release_root: Path, app_target: Path, library_target: Path,
 
         # 5) 成功：清理 backup
         _rmtree(backup)
+        if backup.exists():
+            print(f"旧程序备份目录仍有文件，请安全退出后核对：{backup}")
         print(f"[install] {T('程序已安装到：', 'Installed to: ')}{app_target}")
         # ⚠ 资料目录**必须显式告知**：此前只打印程序路径，用户以为「装进 U 盘 = 资料
         # 也在 U 盘」，换台电脑插上才发现资料留在了上一台的 C 盘里。
@@ -949,14 +1029,10 @@ def install(release_root: Path, app_target: Path, library_target: Path,
         print(f"[install] {T('资料目录：', 'Library folder: ')}{library_target} {_lib_note}")
         # 5.5) 桌面快捷方式（P0-2）：swap 已成功才调用 → 只指正式 App；
         #      失败仅提示手动启动路径，绝不影响安装结果。
-        create_desktop_shortcut(app_target, desktop_dir=desktop_dir)
+        linked = create_desktop_shortcut(app_target, desktop_dir=desktop_dir)
         # 5.6) 用户级安装记录：记住真实 App / Library 位置，供重装/卸载/诊断反查。
         #      自定义安装目录时尤其关键 —— 卸载不得再假定默认目录。
         _write_state(app_target, library_target)
-        if launch:
-            return _run(app_target, library_target, port, no_browser=False)
-        return 0
-
     except Exception as e:
         # 回滚：恢复旧 App / 首装失败清理半成品 / 绝不碰 Library
         if had_old and backup.exists():
@@ -967,7 +1043,42 @@ def install(release_root: Path, app_target: Path, library_target: Path,
             _rmtree(app_target)  # 首装失败：清理半成品，不留可误启动 App
         if staging.exists():
             _rmtree(staging)
-        fail(f"安装失败，已回滚：{e}", rc=3)
+        fail(f"安装失败，请检查程序是否已安全退出及目录是否可写：{e}", rc=3)
+
+    # UI and launch failures must never roll back a successful installation.
+    if launch:
+        return _run(app_target, library_target, port, no_browser=False)
+    if offer:
+        _offer_launch(app_target, library_target, linked)
+    return 0
+
+
+def _dialog(text, flags):
+    try:
+        return ctypes.windll.user32.MessageBoxW(None, text, "Kavira", flags | 0x10000)
+    except (AttributeError, OSError):
+        return 0
+
+
+def _offer_launch(app, lib, linked):
+    start = str(app / LAUNCHER_NAME)
+    status = T("已创建桌面快捷方式。", "Desktop shortcut created.") if linked else T(
+        "未能创建桌面快捷方式，请使用下方启动文件。", "Shortcut unavailable. Use the launcher below.")
+    message = T(f"安装成功。\n{status}\n\n启动文件：{start}\n资料目录：{lib}\n\n现在打开 Kavira 吗？",
+                f"Installation complete.\n{status}\n\nLauncher: {start}\nLibrary: {lib}\n\nOpen Kavira now?")
+    choice = _dialog(message, 0x104 | (0x40 if linked else 0x30))  # Yes/No, default No
+    if not choice:
+        try:
+            choice = 6 if input(message + " [y/N] ").strip().lower() == "y" else 7
+        except (EOFError, KeyboardInterrupt):
+            return
+    if choice == 6:
+        try:
+            os.startfile(start)
+        except OSError as exc:
+            note = f"启动失败，请手动打开：{start}\n{exc}"
+            print(note)
+            _dialog(note, 0x30)
 
 
 # ---------------------------------------------------------------------------
@@ -1120,17 +1231,26 @@ def main(argv: list[str] | None = None) -> int:
     #   显式 --app-target → 校验后使用；否则 TTY 下可交互输入；否则**已装位置**/默认。
     app_target = _resolve_app_target(getattr(args, "app_target", None),
                                      interactive=True, release_root=release_root)
+    error = _validate_app_target(app_target, release_root)
+    if error:
+        fail(error)
     marked = _read_marker_library(app_target)
     if not args.library_target and _uncertain_marker(app_target, marked):
         print(T("旧资料库位置不确定，请先打开程序重新选择或指定 --library-target。",
                 "Confirm your existing library first or specify --library-target."))
         return 2
-    prior = _state_library_target() if _state_app_target() == app_target else None
+    recorded = _state_app_target()
+    prior = _state_library_target() if recorded and (
+        recorded == app_target or _volume_missing(recorded)) else None
+    if not args.library_target and not marked and prior and not prior.is_dir():
+        print(f"上次的资料库无法访问：{prior}。请接回原盘或恢复资料库后重试，未创建空库。")
+        return 2
     library_target = (Path(args.library_target).resolve() if args.library_target
                       else (marked or prior or _default_library_target(app_target)))
     return install(
         release_root, app_target, library_target,
         launch=getattr(args, "launch", False),
+        offer=_interactive_setup(),
         port=args.port,
         smoke=getattr(args, "verify", True),
         desktop_dir=(Path(args.desktop_dir).resolve()
@@ -1138,5 +1258,56 @@ def main(argv: list[str] | None = None) -> int:
     )
 
 
+def _interactive_setup():
+    return (sys.platform == "win32" and sys.stdin is not None and sys.stdin.isatty()
+            and len(sys.argv) > 1 and sys.argv[1] in ("install", "uninstall")
+            and "--yes" not in sys.argv and "--app-target" not in sys.argv)
+
+
+class _SetupOutput:
+    def __init__(self, stream, log):
+        self.stream, self.log = stream, log
+        self.tail = ""
+
+    def write(self, text):
+        self.tail = (self.tail + text)[-1200:]
+        if self.log:
+            try:
+                self.log.write(text)
+                self.log.flush()
+            except OSError:
+                self.log = None
+        return self.stream.write(text)
+
+    def flush(self):
+        self.stream.flush()
+
+
+def _entry():
+    if not _interactive_setup():
+        return main()
+    with contextlib.ExitStack() as stack:
+        try:
+            log = stack.enter_context(tempfile.NamedTemporaryFile(
+                mode="w", prefix="Kavira-setup-", suffix=".log", encoding="utf8", delete=False))
+            print(f"安装与卸载记录：{log.name}")
+        except OSError:
+            log = None
+        output = _SetupOutput(sys.stdout, log)
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                rc = main()
+            except SystemExit as exc:
+                rc = exc.code or 0
+            except (Exception, KeyboardInterrupt) as exc:
+                print(f"操作中止：{exc}")
+                rc = 3
+        if rc or sys.argv[1] == "uninstall":
+            heading = f"操作未完成（代码 {rc}）" if rc else "卸载结果"
+            detail = f"\n\n日志：{log.name}" if log else ""
+            _dialog(heading + "\n\n" + output.tail.strip()[-640:] + detail, 0x30 if rc else 0x40)
+        return rc
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_entry())

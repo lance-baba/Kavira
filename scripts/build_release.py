@@ -226,7 +226,7 @@ def _stage_embedding(dist_root: Path) -> dict:
     return report
 
 
-def _installer_bat(subcmd: str, lang: str = "zh") -> str:
+def _installer_bat(subcmd: str, lang: str = "zh", *, root: bool = False) -> str:
     """生成 installer/*.bat 的内容（**纯 ASCII**）。
 
     硬性约束（否则 cp936 宿主机上 .bat 内嵌中文会乱码）：
@@ -239,13 +239,18 @@ def _installer_bat(subcmd: str, lang: str = "zh") -> str:
     ``lang`` 只决定传给 install.py 的 ``--lang``，从而选择**界面文案语言**；
     ``--lang`` 放在 ``%*`` 之前，用户仍可用 ``install.bat --lang en`` 覆盖。
     """
+    directory = "%~dp0installer" if root else "%~dp0"
     return (
         "@echo off\r\n"
         "setlocal\r\n"
-        "cd /d \"%~dp0\"\r\n"
+        f'pushd "{directory}" || goto media_missing\r\n'
+        "set PYTHONDONTWRITEBYTECODE=1\r\n"
+        "set PYTHONUTF8=1\r\n"
+        "if not exist install.py goto media_missing\r\n"
         "if not exist \"..\\payload\\python-runtime\\python.exe\" goto media_missing\r\n"
         f"..\\payload\\python-runtime\\python.exe install.py {subcmd} --lang {lang} %*\r\n"
         "set RC=%ERRORLEVEL%\r\n"
+        "popd\r\n"
         "if not \"%RC%\"==\"0\" goto failed\r\n"
         "echo.\r\n"
         "echo [OK] Done. Return code 0.\r\n"
@@ -277,10 +282,11 @@ def _stage_installer(dist_root: Path, lang: str = "zh") -> None:
     #   `install.py --app-target X` 会被 argparse 当成「X 是子命令」而报 invalid choice
     #   （旧版 install.bat 写的是 `install.py %*`，缺 `install` 子命令 → 带参数的 CLI 用法一直是坏的）。
     #   同时固定 `--lang <lang>`：双击即得对应语言界面，无需用户记参数。
-    (installer_dir / "install.bat").write_text(
-        _installer_bat("install", lang), encoding="ascii")
-    (installer_dir / "uninstall.bat").write_text(
-        _installer_bat("uninstall", lang), encoding="ascii")
+    for command, label in (("install", "安装 Kavira"), ("uninstall", "卸载 Kavira")):
+        (installer_dir / (command + ".bat")).write_bytes(_installer_bat(command, lang).encode("ascii"))
+        name = label if lang == "zh" else command
+        (dist_root / (name + ".bat")).write_bytes(
+            _installer_bat(command, lang, root=True).encode("ascii"))
     if not (installer_dir / "install.py").is_file():
         _fail_build("installer/install.py 生成失败")
     if not (installer_dir / "release_integrity.py").is_file():
@@ -423,9 +429,11 @@ def _offline_guide(root: Path, *, standard=False) -> None:
 """
     if standard:
         intro = """Kavira 标准版 · Windows x64 · 内部候选
-1. 完整解压 ZIP 后，打开 installer 文件夹，双击 install.bat。
+1. 完整解压 ZIP 后，双击根目录的「安装 Kavira.bat」。按回车使用屏幕显示的实际目录。
    建议使用 SSD，同盘保留压缩包、解压文件和安装目录时请预留至少 6 GB。
    请使用独立程序目录和测试资料库。升级前先备份原资料与配置，退出旧程序。
+   安装成功后可选立即打开。若桌面没有图标，请在程序目录双击 start-windows.bat。
+   卸载请先安全退出，双击根目录的「卸载 Kavira.bat」，建议选择 1 保留资料。
 2. 启动桌面快捷方式，激活后无需再装模型。可先保存笔记再到问答页等待“内置 LFM3 已就绪”。
    试着保存“合唱团在礼堂集合。”并提问“合唱团在哪儿集合？”，点击 [1] 核对原文。
 3. 本版适合查找具体事实。模型可能出错，请核对编号、期限和来源。
