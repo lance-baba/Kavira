@@ -31,11 +31,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import datetime
+import http.client
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -502,7 +504,7 @@ def _verify_staging(staging: Path) -> None:
         raise RuntimeError("staging 缺少 app/launcher.py")
 
 
-def _can_smoke(app_target: Path) -> bool:
+def _can_smoke(app_target: Path, env: dict[str, str] | None = None) -> bool:
     """这个 App 是否具备**真正做启动验证**的条件。
 
     ⚠ 探测方式必须匹配嵌入式运行时的加载机制，否则门禁会「永远通过」：
@@ -522,70 +524,101 @@ def _can_smoke(app_target: Path) -> bool:
         probe = subprocess.run(
             [str(exe), "-c",
              "import sys; sys.path.insert(0, '.'); import app.launcher"],
-            cwd=str(app_target), capture_output=True, text=True, timeout=120)
+            cwd=str(app_target), env=env, capture_output=True, timeout=120)
         return probe.returncode == 0
     except Exception:
         return False
 
 
 def _post_install_smoke(app_target: Path, library_target: Path, port: int) -> int:
-    """启动 → 等 ready → 优雅关闭 → 返回 rc。
-
-    不可 smoke（非 Windows / 运行时不完整）时返回 0（视为通过），
-    让 Linux / 无 runtime 的构建环境安装仍能走完事务。
-    """
-    if not _can_smoke(app_target):
+    """仅验证本次安装的程序。旧资料库和用户配置不得被验证进程打开。"""
+    if sys.platform != "win32":
+        print("[install] " + T("非 Windows，未执行安装后启动验证。",
+                               "Non-Windows host. Launch verification skipped."))
         return 0
-    exe = app_target / "runtime" / "python.exe"
-    env = {**os.environ, "KAVIRA_LIBRARY": str(library_target),
-           "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    with tempfile.TemporaryDirectory(prefix="kavira-install-") as folder:
+        root = Path(folder)
+        cfg = root / "config.ini"
+        cfg.write_text("[AI]\nprovider = offline\nollama_autostart = 0\n", encoding="utf-8")
+        env = {**os.environ, "KAVIRA_LIBRARY": str(root / "Library"),
+               "KAVIRA_STATE_DIR": str(root / "state"), "KAVIRA_CONFIG": str(cfg),
+               "KAVIRA_EMBEDDING_DIR": str(app_target / "resources" / "embedding"),
+               "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        if not _can_smoke(app_target, env):
+            print("[install] " + T("内置运行时无法加载 Kavira，请检查安装包和运行库。",
+                                   "The bundled runtime could not load Kavira. Check the package and runtime."),
+                  file=sys.stderr)
+            return 2
+        return _verify_launch(app_target, port, env)
+
+
+def _child_port(app_target: Path, proc: subprocess.Popen) -> int | None:
+    # 启动器会自动避让端口。绝不能向原端口上的其它程序发送退出请求。
+    if proc.poll() is not None:
+        return None
+    try:
+        pid, port = (app_target / "kavira.pid").read_text(encoding="ascii").splitlines()
+        if int(pid) == proc.pid and 0 < int(port) <= 65535:
+            return int(port)
+    except (OSError, ValueError):
+        pass  # 子进程可能仍在写入
+    return None
+
+
+def _verify_launch(app_target: Path, port: int, env: dict[str, str]) -> int:
     proc = subprocess.Popen(
-        [str(exe), "app/launcher.py", "--no-browser", "--port", str(port)],
+        [str(app_target / "runtime" / "python.exe"), "app/launcher.py",
+         "--no-browser", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(app_target), env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    try:
-        ok = False
-        for _ in range(60):
-            time.sleep(1)
-            try:
-                import http.client
-                c = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
-                c.request("GET", "/healthz", headers={"Host": f"127.0.0.1:{port}"})
-                r = c.getresponse()
-                if r.status == 200 and json.loads(r.read()).get("ok"):
-                    ok = True
-                    break
-            except Exception:
-                pass
-        if ok:
-            ready = False
-            for _ in range(90):
-                try:
-                    import http.client
-                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
-                    c.request("GET", "/api/status", headers={"Host": f"127.0.0.1:{port}"})
-                    r = c.getresponse()
-                    d = json.loads(r.read())
-                    if (d.get("data") or {}).get("ready"):
-                        ready = True
-                        break
-                except Exception:
-                    pass
-                time.sleep(1)
-            ok = ok and ready
-        # 优雅关闭验证
+
+    def request(method: str, path: str) -> dict:
+        actual = _child_port(app_target, proc)
+        if actual is None:
+            return {}
+        conn = http.client.HTTPConnection("127.0.0.1", actual, timeout=4)
         try:
-            import http.client
-            c = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
-            c.request("POST", "/api/system/shutdown", headers={"Host": f"127.0.0.1:{port}"})
-            c.getresponse()
-        except Exception:
+            conn.request(method, path, body=b"{}" if method == "POST" else None,
+                         headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status == 200:
+                data = json.loads(response.read())
+                if isinstance(data, dict):
+                    return data
+        except (OSError, ValueError, http.client.HTTPException):
             pass
+        finally:
+            conn.close()
+        return {}
+
+    try:
+        for _ in range(60):
+            if proc.poll() is not None:
+                return 1
+            if request("GET", "/healthz").get("ok"):
+                break
+            time.sleep(1)
+        else:
+            return 1
+        ready = False
+        for _ in range(90):
+            if proc.poll() is not None:
+                return 1
+            status = request("GET", "/api/status")
+            data = status.get("data") or {}
+            # ready 在打开数据库时就会变真。boot 报告在模型初始化、索引检查结束后才生成。
+            if data.get("boot_error"):
+                break
+            if data.get("ready") and data.get("boot"):
+                ready = True
+                break
+            time.sleep(1)
+        closed = request("POST", "/api/system/shutdown").get("code") == 200
         try:
-            proc.wait(timeout=60)
+            rc = proc.wait(timeout=60)
         except subprocess.TimeoutExpired:
-            proc.kill()
-        return 0 if ok else 1
+            return 1
+        return 0 if ready and closed and rc == 0 else 1
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -593,6 +626,7 @@ def _post_install_smoke(app_target: Path, library_target: Path, port: int) -> in
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=15)
 
 
 SHORTCUT_NAME = "Kavira.lnk"
@@ -871,15 +905,16 @@ def install(release_root: Path, app_target: Path, library_target: Path,
         if smoke:
             rc = _post_install_smoke(app_target, library_target, port)
             if rc != 0:
-                raise RuntimeError(f"安装后 smoke 失败（rc={rc}）")
+                raise RuntimeError(T(f"启动验证失败（代码 {rc}），请检查运行库、端口和安装目录权限。",
+                                     f"Launch check failed ({rc}). Check the runtime, ports and folder permissions."))
 
         # 5) 成功：清理 backup
         _rmtree(backup)
         print(f"[install] {T('程序已安装到：', 'Installed to: ')}{app_target}")
         # ⚠ 资料目录**必须显式告知**：此前只打印程序路径，用户以为「装进 U 盘 = 资料
         # 也在 U 盘」，换台电脑插上才发现资料留在了上一台的 C 盘里。
-        _lib_note = (T("（便携：程序与资料同盘，整根 U 盘拔走即可带走）",
-                       " (portable: app and data on the same drive; unplug the stick and take both)")
+        _lib_note = (T("（便携：程序与资料同盘，请安全退出后用系统弹出 U 盘）",
+                       " (portable: exit Kavira and safely eject the drive before unplugging)")
                      if not str(library_target).lower().startswith(
                          str(_documents_dir()).lower()) else "")
         print(f"[install] {T('资料目录：', 'Library folder: ')}{library_target} {_lib_note}")
