@@ -31,7 +31,7 @@ async function run() {
     return {json:async () => ({code:200,data})};
   };
   try {
-    w.eval(load("app.js") + "\n;window.testUI={loadNotes,send,applyLicenseGate};");
+    await w.eval(load("app.js") + "\n;window.testUI={loadNotes,send,applyLicenseGate}; appReady;");
     const ui = w.testUI;
     await ui.loadNotes();
     ui.applyLicenseGate({license:{activated:false}});

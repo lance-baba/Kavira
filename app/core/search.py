@@ -1636,8 +1636,65 @@ def _short_support(query: str, text: str, score: float, gap: float) -> bool:
     return False
 
 
+# 有范围的口语同义词。仅用于复核一个已通过“可能相关”筛选的候选。
+# 用完整问法匹配，不能在改写时丢掉人名、地区、项目、特定费用等限制条件。
+_ACTIVITY = {
+    "骑行": ("骑车", "骑自行车", "骑行"), "登山": ("爬山", "登山"),
+    "徒步": ("远足", "徒步"), "跑步": ("跑步", "慢跑"),
+    "游泳": ("游泳", "游水"), "露营": ("露营", "野营"),
+}
+_EXPENSE = {
+    "通勤": ("上下班", "上班", "下班", "通勤"),
+    "出差": ("出差", "外派公干", "因公出行", "公干"),
+}
+
+
+def scoped_paraphrase(query: str, text: str) -> str:
+    q = re.sub(r"^(请问|想问一下)[，, ]*", "", query.strip().rstrip("?？。"))
+    body = re.sub(r"(?m)^#.*$", "", text)
+    if len(body) > 500 or re.search(r"待定|未定|未确认|已取消|已作废|另行通知|以.+为准", body):
+        return ""
+    for concept, words in _EXPENSE.items():
+        if not re.fullmatch(r"(?:每天|平时|日常)?(?:" + "|".join(words) +
+                            r")(?:坐车|乘车)?的?(?:钱|费用|开销|开支|车费|交通费)?"
+                            r"(?:能不能|可不可以|能|可以|是否|可否)报销?(?:吗|么|不)?", q):
+            continue
+        # 不把相邻政策或仅有的发票要求当作报销资格。
+        if re.search(concept + r"(?:的)?(?:交通费|车费|费用|费|开支)?(?:可以|可|能|允许|不予|不|不能|不可|不得)报销", body):
+            return concept + " 费用 报销"
+    for concept, words in _ACTIVITY.items():
+        if not re.fullmatch(r"(?:" + "|".join(words) +
+                            r")(?:活动)?(?:出发)?(?:之?前)?(?:在|到|去)?(?:哪儿|哪里|哪|何处)"
+                            r"(?:集合|会合|碰头|集中|等人|等大家|等队友)", q):
+            continue
+        if not re.search(concept, body) or any(
+                word in body for other, aliases in _ACTIVITY.items() if other != concept for word in aliases):
+            continue
+        if len(re.findall(r"集合|会合|碰头", body)) != 1:
+            continue
+        if re.search(r"(?:^|[。\n，；]|" + concept + r"(?:活动)?)(?:集合|会合|碰头)"
+                     r"(?:点|地点|位置)?(?:在|是|为|[：:])[^，。；\n？?]{2,40}(?=[，。；\n]|$)", body):
+            return concept + " 集合地点"
+    return ""
+
+
+def _confirm_paraphrase(db, embedder, query, text, cid, floor, debug):
+    rewrite = scoped_paraphrase(query, text)
+    if not rewrite:
+        return False
+    # 对原问和改写要求双路同一首位，第二次仍需达到正式短笔记阈值和领先幅度。
+    check = _vec_search(db, embedder, rewrite, 2)
+    if len(check) < 2 or check[0][0] != cid:
+        return False
+    first, second = (_sim_from_distance(d) for _, d in check[:2])
+    if debug is not None:
+        debug["paraphrase"] = dict(query=rewrite, first=first, second=second, chunk_id=cid)
+    return (first is not None and second is not None and first >= max(.88, floor)
+            and round(first - second, 4) >= .03)
+
+
 def _short_note(db: Database, embedder, query: str, pairs: list[tuple[str, float]],
-                info: dict, floor: float, allow_support: bool) -> tuple[RelatedNote, bool] | None:
+                info: dict, floor: float, allow_support: bool, debug=None) -> tuple[RelatedNote, bool] | None:
     """只在没有证据时复用向量排名。候选必须是完整的单切片文档。"""
     from .relation_guard import analyze_relation
 
@@ -1676,6 +1733,8 @@ def _short_note(db: Database, embedder, query: str, pairs: list[tuple[str, float
     if re.search(r"品牌|牌子|型号", query) and not re.search(r"品牌|牌子|型号", text):
         return None
     supported = allow_support and _short_support(query, text, score, gap)
+    if not supported and allow_support and gap >= _RELATED_MARGIN:
+        supported = _confirm_paraphrase(db, embedder, query, text, cid, floor, debug)
     if not supported and len(pairs) > 1 and gap < _RELATED_MARGIN:
         return None
     return RelatedNote(did, path, pid, display or title or path,
@@ -1846,7 +1905,7 @@ def hybrid_search(
     if (not accepted and not lex_ids and not codes and _min_corrob > 1
             and ana.question_type not in SEMANTIC_EXCLUDE_QTYPES
             and config.get_bool("SEARCH", "allow_semantic_only", False)):
-        candidate = _short_note(db, embedder, query, vec_pairs, info, _sem_floor, _min_corrob == 2)
+        candidate = _short_note(db, embedder, query, vec_pairs, info, _sem_floor, _min_corrob == 2, debug)
         if candidate:
             note, supported = candidate
             if supported:

@@ -167,7 +167,7 @@ def resolve_python_version(runtime_dir: Path) -> str | None:
     if exe.is_file():
         try:
             r = subprocess.run(
-                [str(exe), "-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"],
+                [str(exe), "-B", "-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"],
                 capture_output=True, text=True, timeout=60)
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()

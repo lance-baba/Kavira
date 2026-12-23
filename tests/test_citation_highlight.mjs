@@ -25,7 +25,6 @@ const ok = (name, cond, detail = "") => {
   else { FAIL++; console.log("  FAIL  " + name + (detail ? "  [" + detail + "]" : "")); }
 };
 
-process.on("unhandledRejection", () => {});   // 顶层 init 的异步失败不应打断测试
 
 /* ---------------- 加载真实 app.js 到 jsdom ---------------- */
 const html = readFileSync(path.join(ROOT, "app/web/index.html"), "utf8");
@@ -58,11 +57,12 @@ doc.querySelector = (s) => realQS(s) || dummy();
 const src = readFileSync(path.join(ROOT, "app/web/app.js"), "utf8");
 const epilogue = "\n;globalThis.__cph = { _claimTextOf, _claimNorm, _sentSpans, _claimTokens,"
   + " _matchEvidenceSentence, _wrapRange, jumpToEvidence, _evidencePhrases };\n";
-vm.runInContext(src + epilogue, dom.getInternalVMContext(), { filename: "app.js" });
+try {
+await vm.runInContext(src + epilogue + "\nappReady;", dom.getInternalVMContext(), { filename: "app.js" });
 const T = window.__cph;
 if (!T || typeof T._matchEvidenceSentence !== "function") {
   console.log("  FAIL  加载 app.js 失败（未导出函数）");
-  process.exit(1);
+  throw new Error("无法载入被测函数");
 }
 
 /* ---------------- A / B / C / E：纯匹配逻辑 ---------------- */
@@ -176,4 +176,7 @@ console.log("\n== F-1：claim 从被点击角标所在段落取得（turn-scoped
 
 console.log("\n" + "=".repeat(52));
 console.log("TOTAL pass=" + PASS + " fail=" + FAIL);
-process.exit(FAIL ? 1 : 0);
+if (FAIL) process.exitCode = 1;
+} finally {
+  window.close();
+}

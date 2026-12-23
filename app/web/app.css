@@ -404,3 +404,13 @@
     box-shadow:0 12px 30px rgba(2,6,23,.28);animation:up .22s ease
   }
   @keyframes up{from{opacity:0;transform:translateY(8px)}}
+
+.ai-guide, #localSetup {
+  margin: 10px 0; padding: 12px 15px; border-radius: 10px;
+  border: 1px solid var(--line-strong); background: var(--bg);
+}
+.ai-guide strong, .answer-label, #localSetup summary { color: var(--accent); font-weight: 600; }
+#localSetup summary { cursor: pointer; }
+#localSetup li { margin: 5px 0; }
+.ai-guide .btn { margin-top: 8px; }
+.answer-label { font-size: 12px; margin-bottom: 5px; }

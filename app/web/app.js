@@ -33,6 +33,36 @@ const I18N_EN = {
   "语言": "Language",
 
   /* ---- 问答 ---- */
+  "<b>欢迎使用 Kavira。</b> 先保存一条资料，再到「笔记」搜索。激活后可以提问，点击回答中的数字核对原文。": "<b>Welcome to Kavira.</b> Save a note and search in Notes. After activation, ask a question and select a citation number to verify the source.",
+  "正在检查本机能力…": "Checking local features…",
+  "配置本地 AI": "Set up local AI",
+  "检索可用": "Search available",
+  "仅关键词检索": "Keyword search only",
+  "本地 AI 生成": "Local AI answer",
+  "云端 AI 生成": "Cloud AI answer",
+  "原文摘录": "Source excerpts",
+  "证据不足": "Insufficient evidence",
+  "模型测试通过": "Model test passed",
+  "已选模型，待测试": "Selected, not tested yet",
+  "模型加载或生成失败，请释放内存再测试": "Model call failed. Free some memory and test again.",
+  "未检测到 Ollama，请先安装并打开": "Ollama not detected. Install and open it first.",
+  "已安装 Ollama，请打开并刷新": "Ollama detected. Open it and refresh.",
+  "无法连接所配置的服务，请核对地址": "Cannot reach the configured endpoint. Check the address.",
+  "没有对话模型，请先在 Ollama 中安装": "No chat model yet. Install one in Ollama.",
+  "请选择已安装的对话模型": "Select an installed chat model.",
+  "找不到已选模型，请重新选择": "Selected model missing. Select another.",
+  "所选模型不支持对话": "Selected model does not support chat.",
+  "未生成时只显示原文摘录，保存、搜索和查看原文不受影响。": "Without AI, you get excerpts. You can still save, search and open notes.",
+  "已选择纯检索模式。": "Search-only mode selected.",
+  "当前使用云端，问题和相关资料会发送给配置的服务商。": "Cloud mode sends questions and relevant passages to the configured provider.",
+  "自动模式已配置云端回退，本地不可用时会向服务商发送问题和相关资料。": "Cloud fallback is enabled. Questions and passages may be sent if local AI fails.",
+  "当前使用自定义 Ollama 地址，请确认服务可信。": "A custom Ollama endpoint is in use. Verify that you trust it.",
+  "本地模型能生成回答，重要信息请点击引用核对。": "The local model can answer. Verify important facts using citations.",
+  "轻量版包含检索模型，对话模型需单独安装。": "The lightweight edition includes search. Install a chat model separately.",
+  "已有服务可跳过。否则，联网后复制下方网址到浏览器，下载安装并打开 Ollama。": "Skip if already running. Otherwise go online, copy the address below into your browser, install and open Ollama.",
+  "在 Ollama 中选择本地对话模型并下载。请先核对体积和内存要求，避免选择云端模型。": "In Ollama, choose and download a local chat model. Check disk and memory requirements and avoid cloud models.",
+  "返回这里，刷新模型列表，选择本地对话模型，再点「测试本地 Ollama」。测试会保存设置，只发送一句测试语。": "Return here, refresh the list, select a chat model and test Ollama. Testing saves settings and sends only a test phrase.",
+  "本地测试未完成，请检查服务后重试。": "Local test did not complete. Check the service and retry.",
   "<b>欢迎使用 Kavira。</b> 我会在你的本地资料里搜索最相关的内容，组织成回答，并标注每一处引用的出处。资料默认保存在本机：使用本地搜索和本地 AI 时无需上传；若你主动配置云端 AI，回答所需的问题和相关资料片段会发送给你选择的服务商。":
     "<b>Welcome to Kavira.</b> I search your local library for the most relevant passages, compose an answer, and cite the source of every claim. Your data stays on this machine by default: local search and local AI need no upload. If you configure a cloud AI, the question and the relevant snippets are sent to the provider you choose.",
   "向你的知识库提问…  (Enter 发送 / Shift+Enter 换行)": "Ask your knowledge base…  (Enter to send / Shift+Enter for a new line)",
@@ -782,7 +812,8 @@ function applyStatus(st) {
   cE.textContent = vecOK ? t("本地智能搜索：可用") : t("本地智能搜索：仅关键词");
   cE.className = "chip " + (vecOK ? "on" : "warn");
 
-  const aiLabel = ({ ollama: t("本地模型"), api: t("云端"), offline: t("尚未配置"), error: t("不可用") }[ai.resolved] || ai.provider_mode || "—");
+  const aiLabel = ai.resolved === "ollama" && ai.generation_check === "failed" ? t("不可用")
+    : ({ ollama: t("本地模型"), api: t("云端"), offline: t("尚未配置"), error: t("不可用") }[ai.resolved] || ai.provider_mode || "—");
   cA.textContent = t("AI 对话：{0}", aiLabel);
   // 悬停说明「为什么是当前状态」—— offline 时尤其要给 reason（如「该模型不支持对话」），
   // 否则用户只看到「尚未配置」，根本不知道卡在哪一步。
@@ -806,7 +837,43 @@ function applyStatus(st) {
   renderStats(d);
   renderEmptyGuide(d);
   applyLicenseGate(d);
+  renderAIGuide(d, vecOK);
 }
+
+function renderAIGuide(d, vecOK) {
+  const ai = d.ai || {};
+  const mode = ai.provider_mode;
+  const status = {
+    no_runtime: ai.local_endpoint === false ? t("无法连接所配置的服务，请核对地址")
+      : ai.runtime_detected ? t("已安装 Ollama，请打开并刷新") : t("未检测到 Ollama，请先安装并打开"),
+    no_model: t("没有对话模型，请先在 Ollama 中安装"),
+    selection_required: t("请选择已安装的对话模型"),
+    model_missing: t("找不到已选模型，请重新选择"),
+    model_not_chat: t("所选模型不支持对话"),
+    ready: ai.generation_check === "failed" ? t("模型加载或生成失败，请释放内存再测试")
+      : ai.generation_check === "passed" ? t("模型测试通过") : t("已选模型，待测试"),
+  };
+  const summary = [S.licenseOK ? t("已激活") : t("未激活"),
+    vecOK ? t("检索可用") : t("仅关键词检索"), status[ai.state] || t("尚未配置")].join(" · ");
+  const cap = $("#aiCapabilities");
+  if (cap.textContent !== summary) cap.textContent = summary;
+  const advice = [];
+  if (ai.resolved === "api") advice.push(t("当前使用云端，问题和相关资料会发送给配置的服务商。"));
+  else {
+    if (mode === "offline") advice.push(t("已选择纯检索模式。"));
+    if (mode === "auto" && ai.cloud_api_configured) advice.push(t("自动模式已配置云端回退，本地不可用时会向服务商发送问题和相关资料。"));
+    if (ai.local_endpoint === false) advice.push(t("当前使用自定义 Ollama 地址，请确认服务可信。"));
+    advice.push(ai.resolved === "ollama" && ai.generation_check === "passed" && ai.local_endpoint !== false
+      ? t("本地模型能生成回答，重要信息请点击引用核对。") : t("未生成时只显示原文摘录，保存、搜索和查看原文不受影响。"));
+  }
+  $("#aiAdvice").textContent = advice.join(" ");
+}
+
+$("#aiSetup").onclick = async () => {
+  await switchTab("settings");
+  const help = $("#localSetup");
+  if (help) { help.open = true; help.scrollIntoView({block:"start"}); help.querySelector("summary").focus(); }
+};
 
 /* 未激活时的功能门禁：只拦「抓网页入库 / AI 问答」，
    笔记浏览、本地搜索、拖入文件与粘贴文字入库**始终可用**（绝不锁用户自己的数据）。 */
@@ -874,6 +941,8 @@ function renderAlerts(d) {
    ⚠ 不在这里推荐任何具体模型 —— 产品尚未拍板推荐型号。 */
 function chatStateText(ai) {
   if (!ai) return "—";
+  if (ai.generation_check === "failed") return t("模型加载或生成失败，请释放内存再测试");
+  if (ai.chat_ready && ai.generation_check === "untested") return t("已选模型，待测试");
   if (ai.chat_ready) return t("✅ 就绪") + (ai.selected_model ? t("（{0}）", ai.selected_model) : "");
   const map = {
     no_runtime: t("未检测到本地 Ollama"),
@@ -943,12 +1012,18 @@ function pushMsg(role, html) {
   return bub;
 }
 
+function answerLabel(bub) {
+  const label = {ollama:t("本地 AI 生成"), api:t("云端 AI 生成"),
+    excerpt:t("原文摘录"), insufficient:t("证据不足")}[bub._answerKind];
+  return label ? '<div class="answer-label">' + esc(label) + '</div>' : "";
+}
+
 function renderStream(bub) {
   const [safe] = splitHold(S.full);
   if (safe === S.rendered) return;
   S.rendered = safe;
   S.holding = S.full.slice(safe.length);
-  bub.innerHTML = mdToHtml(safe, bub._refs) + '<span class="pending-dot"></span>';
+  bub.innerHTML = answerLabel(bub) + mdToHtml(safe, bub._refs) + '<span class="pending-dot"></span>';
   $("#chatScroll").scrollTop = $("#chatScroll").scrollHeight;
 }
 
@@ -996,7 +1071,7 @@ async function send() {
     // 收尾：强制绘制滞留缓冲
     const [safe] = splitHold(S.full);
     const refs = bub._refs || [];
-    bub.innerHTML = mdToHtml(S.full, refs) + (refs.length ? refsHtml(refs) : "");
+    bub.innerHTML = answerLabel(bub) + mdToHtml(S.full, refs) + (refs.length ? refsHtml(refs) : "");
     if (bub._citationWarning) {
       const warning = document.createElement("p");
       warning.className = "alert warn";
@@ -1018,6 +1093,7 @@ async function send() {
   } finally {
     S.busy = false;
     $("#btnSend").disabled = !S.licenseOK;
+    await pollStatus(false);
     $("#chatScroll").scrollTop = $("#chatScroll").scrollHeight;
   }
 }
@@ -1065,6 +1141,7 @@ function handleFrame(f, bub) {
     // 关键词高亮词：随本轮 bubble 保存（turn-scoped，旧轮点击不会串用新轮关键词）
     S.terms = f.terms || [];
     if (bub) {
+      bub._answerKind = f.kind || f.provider;
       bub._terms = S.terms;
       bub._related = f.related || null;
     }
@@ -1077,6 +1154,7 @@ function handleFrame(f, bub) {
     if (f.code === "citation_warning" && bub) bub._citationWarning = f.message;
     else toast("⚠ " + f.message, 3600);
   } else if (f.type === "delta") {
+    if (f.kind) bub._answerKind = f.kind;
     S.full += f.content || "";
     renderStream(bub);   // 未闭合角标滞留，不提前绘制半截标记
   } else if (f.type === "error") {
@@ -2493,7 +2571,7 @@ function inline(s) {
 const CFG_SCHEMA = [
   {
     sec: "AI", title: "AI 对话模型", common: true, test: "ai",
-    desc: "决定回答由谁生成。什么都不改也能正常用 —— 会自动降级成本地检索摘要，不会崩。",
+    desc: "轻量版包含检索模型，对话模型需单独安装。",
     fields: [
       { key: "provider", label: "AI 模式", type: "select",
         tip: "自动模式优先使用本机 Ollama。配置密钥后可回退云端，发送问题、相关片段和近期对话。网页摘要只用本机 Ollama。",
@@ -2688,14 +2766,20 @@ function cfgGroup(g, cfg) {
     '<div class="frow"><label>' + esc(t(f.label)) + "</label></div>" +
     cfgControl(g.sec, f, cfgVal(cfg, g.sec, f.key)) +
     (f.tip ? '<div class="tip">' + esc(t(f.tip)) + "</div>" : "") + "</div>").join("");
+  const help = g.test === "ai" ? '<details id="localSetup"><summary>' + esc(t("配置本地 AI")) +
+    '</summary><ol><li>' + esc(t("已有服务可跳过。否则，联网后复制下方网址到浏览器，下载安装并打开 Ollama。")) +
+    ' <code>ollama.com/download/windows</code></li><li>' +
+    esc(t("在 Ollama 中选择本地对话模型并下载。请先核对体积和内存要求，避免选择云端模型。")) +
+    '</li><li>' + esc(t("返回这里，刷新模型列表，选择本地对话模型，再点「测试本地 Ollama」。测试会保存设置，只发送一句测试语。")) +
+    '</li></ol></details>' : "";
   const testbar = g.test === "ai"
     ? '<div class="testbar">' +
       '<button class="btn" type="button" title="' + attrEsc(t("会先自动保存当前表单，再真实跑一次调用")) + '" onclick="testAI(\'ollama\')">' + esc(t("测试本地 Ollama")) + '</button>' +
       '<button class="btn" type="button" title="' + attrEsc(t("会先自动保存当前表单，再真实跑一次调用")) + '" onclick="testAI(\'api\')">' + esc(t("测试云端 API")) + '</button>' +
-      '<div class="test-out" id="testOut"></div></div>'
+      '<div class="test-out" id="testOut" role="status"></div></div>'
     : "";
   return '<div class="cfg-group"><h4>' + esc(t(g.title)) + "</h4>" +
-    (g.desc ? '<div class="gdesc">' + esc(t(g.desc)) + "</div>" : "") + body + testbar + "</div>";
+    (g.desc ? '<div class="gdesc">' + esc(t(g.desc)) + "</div>" : "") + help + body + testbar + "</div>";
 }
 
 async function loadConfig() {
@@ -2727,7 +2811,7 @@ async function loadConfig() {
 
   $("#cfgForm").innerHTML = common.join("");
   $("#cfgAdvanced").innerHTML = advanced.join("") + extra.join("");
-  refreshOllamaModels();
+  await refreshOllamaModels();
 }
 
 /* 「恢复默认设置」：把表单填回出厂默认值（**不落盘**，用户再点「保存配置」才生效）。
@@ -2966,7 +3050,15 @@ async function testAI(target) {
     out.textContent = t("设置未保存，已取消测试。");
     return;
   }
-  const r = await api("/api/ai/test", { method: "POST", body: JSON.stringify({ target }) });
+  let r;
+  try {
+    r = await api("/api/ai/test", { method: "POST", body: JSON.stringify({ target }) });
+  } catch (err) {
+    out.className = "test-out bad";
+    out.textContent = target === "ollama" ? t("本地测试未完成，请检查服务后重试。") : err.message;
+    return;
+  }
+  if (target === "ollama") await pollStatus(false, true);
   const d = r.data || {};
   out.className = "test-out " + (d.ok ? "ok" : "bad");
   out.textContent = (d.ok ? "✅ " : "❌ ") + (d.detail || r.message || t("未知结果"));
@@ -3083,7 +3175,7 @@ function switchTab(name) {
   $$(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
   $$(".panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + name));
   if (name === "notes") loadNotes();
-  if (name === "settings") { loadConfig(); loadLicense(); loadDataDir(); pollStatus(false); }
+  if (name === "settings") return Promise.all([loadConfig(), loadLicense(), loadDataDir(), pollStatus(false)]);
 }
 
 /* 问答引用跳转（A/B）：
@@ -3348,12 +3440,10 @@ $$("[data-lang]").forEach(b => b.onclick = () => {
 /* ---------------------------- 启动 ---------------------------- */
 applyI18n();          // 静态文案先就位：语言已在文件顶部确定，之后才是动态渲染
 initDropZone();
-loadImportFormats();
-loadConfig();
-loadNotes();
-loadLicense();
-loadDataDir();
-pollStatus(true);
+// 首轮加载完成后方可销毁页面。后续轮询定时器由页面生命周期管理。
+const appReady = Promise.all([
+  loadImportFormats(), loadConfig(), loadNotes(), loadLicense(), loadDataDir(), pollStatus(true)
+]);
 
 $$("#noteSeg button").forEach(b => {
   b.onclick = () => { if (!b.disabled) setNoteView(b.dataset.view); };

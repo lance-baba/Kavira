@@ -43,7 +43,12 @@
           <div class="msg assistant">
             <div class="who">W</div>
             <div class="bubble">
-              <p data-i18n-html="<b>欢迎使用 Kavira。</b> 我会在你的本地资料里搜索最相关的内容，组织成回答，并标注每一处引用的出处。资料默认保存在本机：使用本地搜索和本地 AI 时无需上传；若你主动配置云端 AI，回答所需的问题和相关资料片段会发送给你选择的服务商。"><b>欢迎使用 Kavira。</b> 我会在你的本地资料里搜索最相关的内容，组织成回答，并标注每一处引用的出处。资料默认保存在本机：使用本地搜索和本地 AI 时无需上传；若你主动配置云端 AI，回答所需的问题和相关资料片段会发送给你选择的服务商。</p>
+              <p data-i18n-html="<b>欢迎使用 Kavira。</b> 先保存一条资料，再到「笔记」搜索。激活后可以提问，点击回答中的数字核对原文。"><b>欢迎使用 Kavira。</b> 先保存一条资料，再到「笔记」搜索。激活后可以提问，点击回答中的数字核对原文。</p>
+              <div id="aiGuide" class="ai-guide">
+                <strong id="aiCapabilities" aria-live="polite" data-i18n="正在检查本机能力…">正在检查本机能力…</strong>
+                <div id="aiAdvice"></div>
+                <button class="btn" id="aiSetup" type="button" data-i18n="配置本地 AI">配置本地 AI</button>
+              </div>
               <div id="emptyGuide"></div>
             </div>
           </div>

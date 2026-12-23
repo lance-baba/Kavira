@@ -19,7 +19,6 @@ const ok = (name, cond, detail = "") => {
   if (cond) { PASS++; console.log("  PASS  " + name); }
   else { FAIL++; console.log("  FAIL  " + name + (detail ? "  [" + detail + "]" : "")); }
 };
-process.on("unhandledRejection", () => {});
 
 const html = readFileSync(path.join(ROOT, "app/web/index.html"), "utf8");
 // 该用例断言的是中文界面文案 —— 固定语言，避免跟随宿主 navigator.language 漂移
@@ -62,15 +61,16 @@ const src = readFileSync(path.join(ROOT, "app/web/app.js"), "utf8");
 const epilogue = "\n;globalThis.__coll = { renderNoteList, loadCollections, loadNotes,"
   + " docDisplayTitle, docCollections, isTrashed, openNoteMenu, _closePop, renderCollectionFilter,"
   + " editNoteCollections, editNoteTitle };\n";
-vm.runInContext(src + epilogue, dom.getInternalVMContext(), { filename: "app.js" });
+try {
+await vm.runInContext(src + epilogue + "\nappReady;", dom.getInternalVMContext(), { filename: "app.js" });
 const T = window.__coll;
 if (!T || typeof T.renderNoteList !== "function") {
   console.log("  FAIL  加载 app.js 失败（未导出函数）");
-  process.exit(1);
+  throw new Error("无法载入被测函数");
 }
 
 const tick = () => new Promise(r => setTimeout(r, 60));
-await tick();   // 等顶层 loadNotes() → loadCollections() → renderNoteList() 完成
+
 
 // 1. 分类下拉填充
 const sel = doc.querySelector("#noteCollectionFilter");
@@ -132,10 +132,14 @@ ok("分类弹层每个类目都有『删除类目』按钮（2 类目 → 2 个�
 ok("分类弹层每个类目都有『重命名』按钮（2 类目 → 2 个）",
   realQS_all(".modal .ck-op").length === 2, "n=" + realQS_all(".modal .ck-op").length);
 ok("分类弹层含『新建类目』入口", !!doc.querySelector(".modal #_newColl") || !!doc.querySelector("#_newColl"));
-Array.from(doc.querySelectorAll(".modal-mask")).forEach(x => x.remove());
+realQS(".modal [data-cancel]")?.click();
+await tick();
 T._closePop();
 
 function realQS_all(s) { return doc.querySelectorAll(s); }
 
 console.log(`\n  Collections UI  TOTAL=${PASS + FAIL} PASS=${PASS} FAIL=${FAIL}`);
-process.exit(FAIL ? 1 : 0);
+if (FAIL) process.exitCode = 1;
+} finally {
+  window.close();
+}

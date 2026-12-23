@@ -48,6 +48,28 @@ class ShortNoteTests(unittest.TestCase):
         self.knn.return_value = [(row["chunk_id"], math.sqrt(2 * (1 - score)))
                                  for row, score in [(self.first, top), (self.other, second)]]
 
+    def test_corroborated_paraphrase_and_negative_controls(self):
+        for question, text, supported in (
+            ("外派公干的开支能报吗", "出差费用可以报销。", True),
+            ("爬山之前在哪儿碰头", "登山活动。集合点在车站西门。", True),
+            ("外派公干的开支能报吗", "出差安排已定。住宿费不予报销。", False),
+            ("爬山之前在哪儿碰头", "登山活动。游泳队集合点在车站西门。", False),
+            ("北区爬山之前在哪儿碰头", "南区登山活动。集合点在车站西门。", False),
+            ("爬山之前在哪儿碰头", "登山活动。集合地点待定。", False),
+        ):
+            with self.subTest(question=question, text=text):
+                item = self.add("p", "备忘", text)
+                def results(a, b):
+                    return [(row["chunk_id"], math.sqrt(2 * (1 - score)))
+                            for row, score in [(item, a), (self.other, b)]]
+                for a, b, valid in [(.91, .83, supported), (.879, .82, False), (.91, .907, False)]:
+                    self.knn.side_effect = [results(.87, .84), results(a, b)]
+                    res = self.gw.retrieve(question)
+                    self.assertEqual(bool(res.references), valid)
+                    if valid:
+                        self.assertIn("short-note", res.route)
+                        self.assertGreaterEqual(self.knn.call_count, 2)
+
     def related(self, q=None):
         return getattr(self.gw.retrieve(q or self.query), "related", None)
 

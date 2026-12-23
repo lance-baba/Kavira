@@ -603,8 +603,11 @@ def _zip_packages(roots: list[Path]) -> list[Path]:
         with out.open("xb") as stream:
             try:
                 with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-                    for base, _dirs, files in os.walk(d):
+                    for base, dirs, files in os.walk(d):
+                        dirs[:] = [name for name in dirs if name != "__pycache__"]
                         for f in files:
+                            if f.lower().endswith((".pyc", ".pyo")):
+                                continue
                             p = Path(base) / f
                             z.write(p, p.relative_to(d.parent))
                             n += 1

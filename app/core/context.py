@@ -404,8 +404,8 @@ class AppContext:
                 "state", "reason", "chat_ready", "ollama_available", "ollama_probed",
                 "installed_models", "installed_model_count", "selected_model",
                 "selected_model_installed", "selected_model_capabilities",
-                "cloud_api_configured",
-            )
+                "cloud_api_configured", "runtime_detected", "generation_check", "local_endpoint",
+            ) if k in ready
         }
 
     def _autostart_ollama(self) -> None:

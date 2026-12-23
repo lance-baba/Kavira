@@ -106,6 +106,9 @@ class GatewayState:
     ollama_models: list[str] = field(default_factory=list)
     #: 同一次探测的模型详情（含 capabilities）—— 判定「能不能对话 / 能不能嵌入」用
     ollama_models_meta: list[dict] = field(default_factory=list)
+    # 只保留本进程最后一次真实调用的状态，不持久化请求、回复或服务地址。
+    checked_target: tuple[str, str] | None = None
+    generation_check: str = "untested"
     last_provider: str = "offline"
     last_error: str = ""
     warnings: list[str] = field(default_factory=list)
@@ -477,6 +480,9 @@ class Gateway:
             meta = list(self.state.ollama_models_meta) if available else []
             detail = self.state.ollama_detail
 
+            target = self.state.checked_target
+            check = self.state.generation_check
+
         selected = self.ollama_model
         installed = _model_present(selected, names)
         # 能力标签：有标签且不含 completion → 明确判定「不能对话」（嵌入/向量模型）。
@@ -505,12 +511,20 @@ class Gateway:
         elif state == STATE_NO_RUNTIME and not probed:
             reason = t("尚未探测到本地 Ollama（后台探测中）")
 
+        from . import ollama_runtime
+        local = net_util.is_local_host(self.ollama_host)
+        detected = available or (local and ollama_runtime.find_ollama_exe() is not None)
+        if target != (self.ollama_host, selected) or state != STATE_READY:
+            check = "untested"
         api_key = self.api_key
         api_base = self.api_base
         return {
             "state": state,
             "reason": reason,
             "chat_ready": state == STATE_READY,
+            "runtime_detected": detected,
+            "local_endpoint": local,
+            "generation_check": check,
             "ollama_available": available,
             "ollama_probed": probed,
             "ollama_detail": render(detail),
@@ -523,6 +537,11 @@ class Gateway:
             "api_key_configured": bool(api_key),
             "cloud_api_configured": bool(api_key and api_base),
         }
+
+    def _record_generation(self, target, ok):
+        with self._lock:
+            self.state.checked_target = target
+            self.state.generation_check = "passed" if ok else "failed"
 
     def test_ollama(self, model: str | None = None) -> dict:
         """真实跑一次对话探针，验证模型真的可用（而不只是进程活着）。"""
@@ -539,7 +558,9 @@ class Gateway:
             return {"ok": False, "target": "ollama", "detail": info["detail"]}
 
         installed = {m["name"] for m in info["models"]}
-        if installed and not _model_present(name, sorted(installed)):
+        if not installed:
+            return {"ok": False, "target": "ollama", "detail": "运行时在线，但没有模型。请先在 Ollama 安装本地对话模型。"}
+        if not _model_present(name, sorted(installed)):
             return {
                 "ok": False,
                 "target": "ollama",
@@ -548,8 +569,9 @@ class Gateway:
                 "models": sorted(installed),
             }
 
+        target = (self.ollama_host, name)
         status, data = net_util.http_post_json(
-            net_util.join_url(self.ollama_host, "/api/chat"),
+            net_util.join_url(target[0], "/api/chat"),
             {
                 "model": name,
                 "messages": [{"role": "user", "content": "回复两个字：可用"}],
@@ -560,11 +582,15 @@ class Gateway:
             with_proxy=False,
         )
         if status != 200:
+            self._record_generation(target, False)
             msg = data.get("error") if isinstance(data, dict) else data
             return {"ok": False, "target": "ollama", "detail": f"调用失败：{str(msg)[:160]}"}
         reply = ""
         if isinstance(data, dict):
             reply = ((data.get("message") or {}).get("content") or data.get("response") or "").strip()
+        self._record_generation(target, bool(reply))
+        if not reply:
+            return {"ok": False, "target": "ollama", "detail": "模型没有返回正文。请检查模型是否支持对话，释放内存后重试。"}
         return {
             "ok": True,
             "target": "ollama",
@@ -706,8 +732,9 @@ class Gateway:
 
     @staticmethod
     def build_prompt(query: str, result: search_mod.SearchResult, history: list[dict] | None) -> str:
+        passages = list(Gateway._passages(query, result))
         parts = ["【资料片段】"]
-        parts.extend(head + body for _, head, body in Gateway._passages(query, result))
+        parts.extend(head + body for _, head, body in passages)
         if len(parts) == 1:
             parts.append("（检索无命中，知识库中暂无与该问题相关的切片）")
         parts.append("")
@@ -719,8 +746,30 @@ class Gateway:
                 parts.append(f"{role}：{str(turn.get('content', ''))[:500]}")
             parts.append("")
 
+        # 只依据本轮实际可见的原文提示阅读方式，不把推测的答案或新来源塞给模型。
+        visible = "\n".join(body for _, _, body in passages)
+        rewrite = ""
+        if len(passages) == 1:
+            # _query_window 会折叠换行，须在原文剔除标题，并确认整个短段确实可见。
+            raw = passages[0][0]["content"]
+            if " ".join(raw.split()) == visible:
+                rewrite = search_mod.scoped_paraphrase(query, raw)
+            if rewrite:
+                parts.insert(0, f"【阅读要求】将问题按同义表达「{rewrite}」理解，保留原文的适用范围和限制。")
+        if re.search(r"联络|联系|协调|对接|召集", query) and re.search(r"协调人|联系人|联络人|对接人|召集人", visible):
+            parts.insert(0, "【阅读要求】问活动联络或协调时，优先用同一活动现行通知中的协调人、"
+                         "联系人等明确角色回答。沿用原文职务和姓名并标注出处，不另行推断其他职务。")
+        codes = search_mod.identifiers(query)
+        if (len(codes) == 1 and re.search(r"什么|哪[个件台种]|啥", query)
+                and any(search_mod.identifiers(clause) == codes and
+                        re.search(r".{1,40}的.{0,8}(?:编号|单号|序号|号码|编码)(?:是|为|[：:]|\s)", clause)
+                        for clause in re.split(r"[。，；！？\n]", visible))):
+            parts.insert(0, "【阅读要求】原文直接写明某物的编号时，可反向按该编号查出对应物品。"
+                         "问物品时直接答出原文的完整物品名称和引用。不得推断未写明的故障、价格或其他属性。")
         parts.append("【当前问题】")
         parts.append(query)
+        if rewrite:
+            parts.append(f"请用一句话引用原文里关于「{rewrite}」的规定或安排，保留限定条件和引用编号。")
         return "\n".join(parts)
 
     # ------------------------------------------------------------------
@@ -854,16 +903,20 @@ class Gateway:
             related = getattr(result, "related", None)
             if related is not None and guard is None and related.doc_id not in hidden:
                 meta["related"] = vars(related)
+        codes = search_mod.identifiers(query)
+        if (no_evidence or missing_fact or expired_only or
+                (guard is not None and not guard.allow_relation_claim)):
+            meta["kind"] = "insufficient"
+        unmatched = codes and not codes.issubset(search_mod.identifiers(" ".join(
+            f"{p.get('title', '')} {p.get('content', '')}" for p in result.parents)))
+        if unmatched:
+            meta["kind"] = "insufficient"
         yield meta
 
-        codes = search_mod.identifiers(query)
-        if codes:
-            evidence_codes = search_mod.identifiers(" ".join(
-                f"{p.get('title', '')} {p.get('content', '')}" for p in result.parents))
-            if not codes.issubset(evidence_codes):
-                yield {"type": "delta", "content": "资料不足，未找到与所问编号完全匹配的证据。请核对编号或等待索引完成。"}
-                yield {"type": "done"}
-                return
+        if unmatched:
+            yield {"type": "delta", "content": "资料不足，未找到与所问编号完全匹配的证据。请核对编号或等待索引完成。"}
+            yield {"type": "done"}
+            return
 
         # ---- 被守卫拦截：走**受控回答**，绝不把问题交给 LLM 自由生成 ----
         # 引用帧已在上面下发，所以用户仍能看到 anchor / 冲突证据并自行核验。
@@ -916,6 +969,7 @@ class Gateway:
             got_content = False
             got_done = False
             stream_error = ""
+            target = (self.ollama_host, self.ollama_model)
             for frame in self._stream_ollama(query, history, result):
                 ft = frame.get("type")
                 if ft == "delta":
@@ -936,6 +990,7 @@ class Gateway:
                 else:
                     yield frame
 
+            self._record_generation(target, got_content and not stream_error)
             # A. 有正文且无异常（含正常 EOF / 收到 done）→ 成功结束，绝不降级
             if got_content and not stream_error:
                 yield from _citation_notices(generated, refs)
@@ -969,6 +1024,7 @@ class Gateway:
             yielded = False
             for frame in self._stream_api(query, history, result):
                 if frame.get("type") == "delta":
+                    frame["kind"] = "api"
                     generated.append(frame["content"])
                     yielded = True
                 yield frame
@@ -986,6 +1042,8 @@ class Gateway:
         if notice:
             yield {"type": "notice", "message": notice}
         for frame in self._offline_answer(query, result):
+            if frame.get("type") == "delta":
+                frame["kind"] = "excerpt"
             yield frame
         yield {"type": "done"}
 
