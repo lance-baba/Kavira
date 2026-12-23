@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import os
 import threading
 import time
@@ -85,7 +86,7 @@ class AppContext:
         #    import 第三方重量级库（如 onnxruntime）的动作，否则第三方内部
         #    的 platform.system() → cmd /c ver 会闪出黑框。见 app/core/proc.py。
         proc_mod.install_silent_subprocess()
-        with self._boot_lock:
+        with self._boot_lock, ExitStack() as boot_cleanup:
             if self.db is not None:
                 return self.boot_report
 
@@ -140,6 +141,16 @@ class AppContext:
 
             # 3) 先建网关（其 Ollama 健康探测带 60s 缓存），供嵌入源解析复用
             self.gateway = llm.get_gateway(db=self.db, embedder=None)
+
+            # Overlap only the private CPU runner with local embedding startup.
+            # Keep the gateway unchanged during embedding resolution. If boot is
+            # cancelled or fails, stop the private process before releasing the lock.
+            private = bundled_ai.discover(Path(__file__).resolve().parents[2] / "resources/local-ai")
+            preload = (probe_ollama and private is not None and bundled_ai.want_builtin()
+                       and config.get_str("AI", "embedding_source", "local_onnx") == "local_onnx")
+            if preload:
+                boot_cleanup.callback(private.stop)
+                private.start()
 
             # 4) 解析嵌入源（含 onnxruntime AVX2 防护 / 逐级降级 / 维度自动探测）
             resolved = embedder_mod.resolve(
@@ -244,9 +255,10 @@ class AppContext:
             #    在这之前先把「Ollama 静默自启动」丢到后台 —— 它会（若需要）拉起
             #    ollama serve 并刷新健康缓存；本步不阻塞，拿到的可能是「未在线」，
             #    随后前端轮询会自然收敛到真实状态。
-            self.gateway.builtin = bundled_ai.discover(Path(__file__).resolve().parents[2] / "resources/local-ai")
+            self.gateway.builtin = private
             if probe_ollama and self.gateway.using_builtin:
-                self.gateway.sync_builtin()
+                if not preload:
+                    self.gateway.sync_builtin()
             elif probe_ollama and config.get_str("AI", "provider", "auto") != "builtin":
                 threading.Thread(target=self._autostart_ollama, daemon=True).start()
             try:
@@ -310,6 +322,7 @@ class AppContext:
                 "上下文就绪 (%.0fms) 嵌入源=%s 向量=%s",
                 (time.time() - t0) * 1000, resolved.source, self.boot_report["vec_ready"],
             )
+            boot_cleanup.pop_all()  # shutdown now owns the private runner
             return self.boot_report
 
     # ------------------------------------------------------------------

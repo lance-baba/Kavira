@@ -228,7 +228,7 @@ class Builtin:
         try:
             reply = _local(port, "/api/chat", {
                 "model": MODEL, "messages": [{"role": "user", "content": "请只回复可用"}],
-                "stream": False, "options": {"num_predict": 8, "temperature": 0}})
+                "think": False, "stream": False, "options": {"num_predict": 8, "temperature": 0}})
             ok = bool(reply["message"]["content"].strip())
         except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
             ok = False

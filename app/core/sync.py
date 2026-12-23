@@ -12,7 +12,9 @@ exFAT 时间戳精度只有 2 秒，且等长编辑（把"买"改成"卖"）字�
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import os
 import sqlite3
 import threading
 import time
@@ -47,8 +49,70 @@ def prefix_hash(p: Path, size: int = PREFIX_BYTES) -> str:
         return hashlib.blake2b(data, digest_size=8).hexdigest()
 
 
+class _ChangeSignal:
+    """Wake the existing scanner on Windows. The periodic scan remains authoritative."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.handle = None
+
+    def __enter__(self):
+        if os.name != "nt":
+            return self
+        try:
+            k = self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            find = k.FindFirstChangeNotificationW
+            find.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32]
+            find.restype = ctypes.c_void_p
+            # File or directory name, size, last write. Do not wake on reads.
+            k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k.WaitForSingleObject.restype = ctypes.c_uint32
+            k.FindNextChangeNotification.argtypes = [ctypes.c_void_p]
+            k.FindCloseChangeNotification.argtypes = [ctypes.c_void_p]
+            h = find(str(self.folder), True, 0x01 | 0x02 | 0x08 | 0x10)
+            if h and h != ctypes.c_void_p(-1).value:
+                self.handle = ctypes.c_void_p(h)
+        except (OSError, AttributeError):
+            # Restricted hosts may not expose the notification API.
+            log.debug("目录通知不可用，继续定时扫描", exc_info=True)
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self.handle:
+            self.kernel.FindCloseChangeNotification(self.handle)
+            self.handle = None
+
+    def wait(self, stop, timeout):
+        end = deadline = time.monotonic() + timeout
+        changed = False
+        while not stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return changed
+            if not self.handle:
+                stop.wait(remaining)
+                return changed
+            # Stop can interrupt within 200 ms. Rearm before debouncing to catch
+            # atomic saves, bursts of writes, and edits during the next scan.
+            rc = self.kernel.WaitForSingleObject(self.handle, min(200, max(1, int(remaining * 1000))))
+            if rc == 258:  # WAIT_TIMEOUT
+                continue
+            if rc != 0 or not self.kernel.FindNextChangeNotification(self.handle):
+                self.close()
+                return True
+            now = time.monotonic()
+            if not changed:
+                end = now + 2.0
+            changed = True
+            deadline = min(end, now + .35)
+        return False
+
+
 class NoteSyncer:
-    """后台轮询扫描 data/notes 的轻量增量同步器。"""
+    """定时增量扫描 notes，Windows 小型资料库在目录变更后提前扫描。"""
 
     def __init__(self, db: Database, embedder=None) -> None:
         self.db = db
@@ -60,7 +124,6 @@ class NoteSyncer:
         self._first_scan_done = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._initial: threading.Thread | None = None
         self._lock = threading.Lock()
         # rel_path -> {"mtime","size","prefix"}
         self._state: dict[str, dict] = {}
@@ -370,6 +433,10 @@ class NoteSyncer:
     def _loop(self) -> None:
         log.info("外部文件增量同步已启动（基准间隔 %ds，扫描成本随资料量自适应）",
                  self.interval)
+        with _ChangeSignal(paths.NOTES_DIR) as signal:
+            self._scan_loop(signal)
+
+    def _scan_loop(self, signal):
         while not self._stop.is_set():
             report: dict = {}
             try:
@@ -380,7 +447,11 @@ class NoteSyncer:
                 wait_s = self._next_interval(report)
             except Exception:  # noqa: BLE001 - 间隔计算失败就退回基准，绝不退出循环
                 wait_s = self.interval
-            self._stop.wait(wait_s)
+            # Avoid a scan storm when bulk-importing into large libraries.
+            if len(self._state) > 10_000:
+                self._stop.wait(wait_s)
+            else:
+                signal.wait(self._stop, wait_s)
         log.info("外部文件增量同步已停止")
 
     def start(self, run_now: bool = True) -> None:
@@ -391,24 +462,16 @@ class NoteSyncer:
             self._stop.clear()
             self._thread = threading.Thread(target=self._loop, name="note-syncer", daemon=True)
             self._thread.start()
-            if run_now:
-                self._initial = threading.Thread(target=self._safe_initial_scan, daemon=True)
-                self._initial.start()
-
-    def _safe_initial_scan(self) -> None:
-        try:
-            self.scan_once()
-        except Exception as exc:  # noqa: BLE001
-            log.error("首次全量扫描异常: %s", exc)
+            # The worker already scans on entry. Keep the run_now parameter
+            # for existing callers, without racing a second initial scan.
 
     def stop(self, timeout: float | None = None) -> None:
         with self._lock:
             self._stop.set()
-            for t in (self._thread, self._initial):
-                if t and t.is_alive():
-                    t.join(timeout=timeout)
-                    if t.is_alive():
-                        raise TimeoutError("同步尚未结束")
+            if self._thread and self._thread.is_alive():
+                self._thread.join(timeout=timeout)
+                if self._thread.is_alive():
+                    raise TimeoutError("同步尚未结束")
 
     def status(self) -> dict:
         return {
