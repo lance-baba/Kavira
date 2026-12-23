@@ -246,6 +246,8 @@ def _installer_bat(subcmd: str, lang: str = "zh", *, root: bool = False) -> str:
         f'pushd "{directory}" || goto media_missing\r\n'
         "set PYTHONDONTWRITEBYTECODE=1\r\n"
         "set PYTHONUTF8=1\r\n"
+        'set "KAVIRA_SETUP_UI="\r\n'
+        'if "%~1"=="" set "KAVIRA_SETUP_UI=1"\r\n'
         "if not exist install.py goto media_missing\r\n"
         "if not exist \"..\\payload\\python-runtime\\python.exe\" goto media_missing\r\n"
         f"..\\payload\\python-runtime\\python.exe install.py {subcmd} --lang {lang} %*\r\n"
@@ -253,6 +255,7 @@ def _installer_bat(subcmd: str, lang: str = "zh", *, root: bool = False) -> str:
         "popd\r\n"
         "if not \"%RC%\"==\"0\" goto failed\r\n"
         "echo.\r\n"
+        "if defined KAVIRA_SETUP_UI exit /b 0\r\n"
         "echo [OK] Done. Return code 0.\r\n"
         "goto hold\r\n"
         ":failed\r\n"
@@ -276,6 +279,7 @@ def _stage_installer(dist_root: Path, lang: str = "zh") -> None:
     installer_dir = dist_root / "installer"
     installer_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(HERE / "install_windows.py", installer_dir / "install.py")
+    shutil.copy2(HERE / "setup_window.py", installer_dir / "setup_window.py")
     # 介质校验唯一实现：安装器同目录副本，避免「构建/校验」两套枚举漂移
     shutil.copy2(HERE / "release_integrity.py", installer_dir / "release_integrity.py")
     # ⚠ 两个 .bat 都必须带上**子命令**：install.py 是 subparsers 结构，
@@ -429,11 +433,11 @@ def _offline_guide(root: Path, *, standard=False) -> None:
 """
     if standard:
         intro = """Kavira 标准版 · Windows x64 · 内部候选
-1. 完整解压 ZIP 后，双击根目录的「安装 Kavira.bat」。按回车使用屏幕显示的实际目录。
+1. 完整解压 ZIP 后，双击根目录的「安装 Kavira.bat」。确认推荐位置或点“浏览”，再点“开始安装”。
    建议使用 SSD，同盘保留压缩包、解压文件和安装目录时请预留至少 6 GB。
    请使用独立程序目录和测试资料库。升级前先备份原资料与配置，退出旧程序。
    安装成功后可选立即打开。若桌面没有图标，请在程序目录双击 start-windows.bat。
-   卸载请先安全退出，双击根目录的「卸载 Kavira.bat」，建议选择 1 保留资料。
+   卸载请先安全退出，双击根目录的「卸载 Kavira.bat」，建议选择“卸载并保留资料”。
 2. 启动桌面快捷方式，激活后无需再装模型。可先保存笔记再到问答页等待“内置 LFM3 已就绪”。
    试着保存“合唱团在礼堂集合。”并提问“合唱团在哪儿集合？”，点击 [1] 核对原文。
 3. 本版适合查找具体事实。模型可能出错，请核对编号、期限和来源。
@@ -445,6 +449,9 @@ def _offline_guide(root: Path, *, standard=False) -> None:
     path = root / "START_HERE.txt"
     original = path.read_text("utf-8-sig")
     before = original[:original.index("激活并配置模型后")]
+    if standard:
+        before = before.replace("解压后进入 installer 文件夹，双击 install.bat，等它跑完。",
+                                "在解压后的根目录双击「安装 Kavira.bat」，确认位置后点「开始安装」。")
     after = original[original.index("资料存在哪、会不会丢"):]
     path.write_text(intro + before + after, encoding="utf-8-sig")
     manual = root / "User-Manual-ZH.txt"

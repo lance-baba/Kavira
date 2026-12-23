@@ -372,6 +372,46 @@ def _normalize_user_path(raw: str) -> str:
     return s
 
 
+def _windows_ui():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import setup_window
+    return setup_window
+
+
+def _browse_target(folder):
+    if _looks_like_kavira_app(folder):
+        return folder
+    if folder == Path(folder.anchor) or any(folder.iterdir()):
+        return folder / APP_DIRNAME if folder.name.lower() == "kavira" else folder / "Kavira" / APP_DIRNAME
+    return folder
+
+
+def _prior_library(app):
+    recorded = _state_app_target()
+    if recorded and (recorded == app or _volume_missing(recorded)):
+        return _state_library_target()
+    return None
+
+
+def _choose_app(default, release_root):
+    def preview(app):
+        return _read_marker_library(app) or _prior_library(app) or _default_library_target(app)
+
+    def validate(app):
+        err = _validate_app_target(app, release_root)
+        if err:
+            return err
+        if _uncertain_marker(app, _read_marker_library(app)):
+            return "原资料库位置无法确认。请接回原盘，或启动旧版核对资料位置。"
+        if not _read_marker_library(app) and _prior_library(app) and not preview(app).is_dir():
+            return f"找不到原资料库：{preview(app)}。请接回原盘，或先恢复资料库。"
+        return None
+
+    return _windows_ui().choose(default, preview, validate, _browse_target)
+
+
 def _resolve_app_target(explicit: str | None, *, interactive: bool,
                         release_root: Path | None = None) -> Path:
     """解析最终 App 安装目录：CLI 显式 > 交互输入 > 默认值。
@@ -395,6 +435,12 @@ def _resolve_app_target(explicit: str | None, *, interactive: bool,
         print(f"上次的程序盘不可用：{prior}。下面显示的是本机建议位置。")
         prior = None
     default = prior or _default_app_target()
+    if interactive and _interactive_setup() and _LANG == "zh":
+        choice = _choose_app(default, release_root)
+        if choice is None:
+            print("已取消安装。")
+            raise SystemExit(0)
+        return choice.resolve()
     if not (interactive and sys.stdin is not None and sys.stdin.isatty()):
         return default
 
@@ -804,7 +850,9 @@ def verify_release(root: Path, *, deep: bool = True):
 
 def _prompt_menu(app_target: Path, library_target: Path) -> int:
     """交互卸载菜单：返回 1（保留资料，默认）或 2（彻底删除）。"""
-    print("Kavira 卸载程序\n")
+    if _interactive_setup() and _LANG == "zh":
+        return _windows_ui().uninstall_choice(app_target, library_target)
+    print("Kavira 卸载程序\\n")
     print(f"程序目录：\n  {app_target}\n")
     print(f"资料目录：\n  {library_target}\n")
     print("请选择：\n")
@@ -820,7 +868,9 @@ def _prompt_menu(app_target: Path, library_target: Path) -> int:
 
 def _prompt_delete_confirm(library_target: Path) -> bool:
     """彻底卸载的二次确认：必须**逐字**输入 ``DELETE``（不接受 y/yes）。"""
-    print(f"\n即将永久删除：\n  {library_target}\n")
+    if _interactive_setup() and _LANG == "zh":
+        return _windows_ui().confirm_delete(library_target)
+    print(f"\\n即将永久删除：\n  {library_target}\n")
     print("其中包含你导入、保存和创建的全部资料。\n")
     print("此操作不可恢复。请输入：\n")
     print("  DELETE\n")
@@ -1239,9 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
         print(T("旧资料库位置不确定，请先打开程序重新选择或指定 --library-target。",
                 "Confirm your existing library first or specify --library-target."))
         return 2
-    recorded = _state_app_target()
-    prior = _state_library_target() if recorded and (
-        recorded == app_target or _volume_missing(recorded)) else None
+    prior = _prior_library(app_target)
     if not args.library_target and not marked and prior and not prior.is_dir():
         print(f"上次的资料库无法访问：{prior}。请接回原盘或恢复资料库后重试，未创建空库。")
         return 2
@@ -1259,7 +1307,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _interactive_setup():
-    return (sys.platform == "win32" and sys.stdin is not None and sys.stdin.isatty()
+    return (sys.platform == "win32"
+            and (os.environ.get("KAVIRA_SETUP_UI") == "1"
+                 or (sys.stdin is not None and sys.stdin.isatty()))
             and len(sys.argv) > 1 and sys.argv[1] in ("install", "uninstall")
             and "--yes" not in sys.argv and "--app-target" not in sys.argv)
 
