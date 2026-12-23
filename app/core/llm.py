@@ -256,8 +256,20 @@ def _fact_sources(query: str, parents: list[dict]) -> list[dict]:
     return []
 
 
+# 这些问法的口语主语可能与原文不同，仅检查可见原文，不能由题目推断值。
+_ROLE = r"(?:姓名|名字|司机|老师|教练|医生|主任|经理|负责人|联系人|讲解员|工作人员|指挥)"
+_DETAIL_CHECKS = (
+    (re.compile(r"(?:在|位于|到|去)?(?:哪一?层楼?|几楼|第几层)"),
+     re.compile(r"(?:地下|地上|负|第)?[零〇一二三四五六七八九十百两0-9]+\s*(?:楼|层)|(?<![a-zA-Z0-9])[Bb]\d+层?(?![a-zA-Z0-9])")),
+    (re.compile(r"姓什么|姓啥|贵姓|" + _ROLE + r"(?:的)?(?:叫|是)什么名字"),
+     re.compile(r"(?:姓(?![名氏])|姓氏(?:是|为|[：:])|" + _ROLE + r"(?:叫|是|为|[：:]))\s*"
+                r"(?!(?:未知|未定|不详|暂无|保密|待定|尚未|未公|没有|未提|未填|未留|未写|不知))"
+                r"[\u3400-\u9fff]{1,4}(?=[，。；、\s]|$)")),
+)
+
+
 def _missing_fact(query: str, passages: list[str]) -> bool:
-    checks = [value for question, value in _FACT_CHECKS if question.search(query)]
+    checks = [value for question, value in _FACT_CHECKS + _DETAIL_CHECKS if question.search(query)]
     if not checks:
         return False
     codes = search_mod.identifiers(query)

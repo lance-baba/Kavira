@@ -340,7 +340,10 @@ _OVERVIEW_PHRASES = (
 
 def is_section_overview(query: str) -> bool:
     """是否为「整节概况」型问句（coverage / section-summary）。"""
+    # “过期会怎么样”问的是后果，“流程是怎么样的”才要求概览。
     q = query or ""
+    if _MEASURE.search(q) or re.search(r"(?:如果|假如|一旦|[后了])[^？。]*会怎么样", q):
+        q = q.replace("会怎么样", "")
     return any(ph in q for ph in _OVERVIEW_PHRASES)
 
 
@@ -1577,16 +1580,64 @@ def _supported_units(units: set[str], content: str) -> bool:
         if unit == "年" and re.fullmatch(r"(?:[12]\d{3}|[一二][〇零一二三四五六七八九]{3})", value):
             continue  # 日历年份不能用作持续时长
         found.add(unit)
+        if unit == "自然日":
+            found.add("天")
     return units.issubset(found)
 
 
-# 仅适用于当前本机 E5 的浏览建议。保持现有语义引用的门槛和旁证要求。
+def _incidental_terms(query: str, terms: list[str]) -> bool:
+    """长问句只碰到单字、时长或否定助动词残片时，不能确定主题。"""
+    if (not terms or len("".join(_CJK_RUN_RE.findall(query))) < 6
+            or not re.search(r"[?？吗呢哪几怎何谁啥]|什么|多久|多少", query)
+            or re.search(r"[「『“\"']", query)):
+        return False
+    return all(
+        (len(t) == 1 and _CJK_RUN_RE.fullmatch(t))
+        or _MEASURE.fullmatch(t)
+        or (len(t) == 2 and t[0] in "会能要可" and "不" + t in query)
+        for t in terms
+    )
+
+
+# 本机 E5 短笔记。浏览提示和可引用证据分开判断，均复用已有的向量候选。
 _RELATED_FLOOR = 0.86
 _RELATED_MARGIN = 0.01
+_SHORT_NOISE = frozenset("的了是否有在和与及也就都为从把到吗呢吧啊呀么哪几怎何啥请问谁"
+                         "你我他她它这那能会要可以得该时多久个再还最天年月日一二三四五六七八九十")
 
 
-def _related_note(db: Database, embedder, query: str, pairs: list[tuple[str, float]],
-                  info: dict, floor: float) -> RelatedNote | None:
+def _short_support(query: str, text: str, score: float, gap: float) -> bool:
+    """向量之外还须有同一句原文的字面支撑。不能只凭孤立近邻充当来源。"""
+    if (score < .88 or gap <= 0 or len(query) > 64 or len(text) > 500
+            or _MEASURE.search(query) or re.search(
+                r"[A-Za-z]|密码|口令|电话|手机|价格|多少[钱元]|姓名|姓什么|名字|几楼|哪层|"
+                r"哪一层|日期|哪天|几号|型号|牌子|品牌|为什么|原因|负责", query)):
+        return False
+    units = set(_ASKED_UNIT.findall(query))
+    duration = "多久" in query
+    # 仅支持可限定范围的时长、量值、地点或方向选择。开放式问题仍只给浏览建议。
+    if not (units or duration or re.search(r"哪[儿里边条侧处]|何处", query)):
+        return False
+    # 跳过一个汉字后仍能对应的相邻字对，例如“雪滑”与“雪后滑”。
+    pairs = {(a, b) for run in _CJK_RUN_RE.findall(query) for a, b in zip(run, run[1:])
+             if a != b and a not in _SHORT_NOISE and b not in _SHORT_NOISE}
+    chars = set("".join(_CJK_RUN_RE.findall(query))) - _SHORT_NOISE
+    for line in re.split(r"[。！？；\n]", text):
+        if not line or line.lstrip().startswith("#") or not _supported_units(units, line):
+            continue
+        if duration and not any(u in {"工作日", "自然日", "天", "周", "小时", "分钟", "秒钟", "秒"}
+                                for _, u in _MEASURE.findall(line)):
+            continue
+        if gap >= .03 and any((a, b) in pairs for a, b in zip(line, line[2:])):
+            return True
+        # 时长题还可用三个不同的字和明确的时长佐证。日期或数量不算持续时间。
+        if duration and gap >= .005 and len(chars.intersection(line)) >= 3:
+            return True
+    return False
+
+
+def _short_note(db: Database, embedder, query: str, pairs: list[tuple[str, float]],
+                info: dict, floor: float, allow_support: bool) -> tuple[RelatedNote, bool] | None:
     """只在没有证据时复用向量排名。候选必须是完整的单切片文档。"""
     from .relation_guard import analyze_relation
 
@@ -1599,9 +1650,13 @@ def _related_note(db: Database, embedder, query: str, pairs: list[tuple[str, flo
     score = _sim_from_distance(distance)
     if score is None or score < max(_RELATED_FLOOR, floor):
         return None
+    gap = 0.0
     if len(pairs) > 1:
         runner_up = _sim_from_distance(pairs[1][1])
-        if runner_up is None or round(score - runner_up, 4) < _RELATED_MARGIN:
+        if runner_up is None:
+            return None
+        gap = round(score - runner_up, 4)
+        if gap < _RELATED_MARGIN and not (allow_support and "多久" in query and gap >= .005):
             return None
     ci = info.get(cid)
     if not ci or not ci["parent_id"]:
@@ -1618,9 +1673,14 @@ def _related_note(db: Database, embedder, query: str, pairs: list[tuple[str, flo
     if not path:
         return None
     text = parent["content"]
+    if re.search(r"品牌|牌子|型号", query) and not re.search(r"品牌|牌子|型号", text):
+        return None
+    supported = allow_support and _short_support(query, text, score, gap)
+    if not supported and len(pairs) > 1 and gap < _RELATED_MARGIN:
+        return None
     return RelatedNote(did, path, pid, display or title or path,
                        _semantic_snippet(text, _real_anchor_terms(text)),
-                       parent["source_start_line"], parent["source_end_line"])
+                       parent["source_start_line"], parent["source_end_line"]), supported
 
 
 def hybrid_search(
@@ -1675,6 +1735,10 @@ def hybrid_search(
                 ids = _like_search(db, [code], candidates)[0]
             exact.extend(ids)
         lex_ids = list(dict.fromkeys(exact + lex_ids))
+    elif ana.question_type != "coverage" and _incidental_terms(query, search_terms):
+        if debug is not None:
+            debug["incidental_terms"] = list(search_terms)
+        lex_ids, tier_of = [], {}
     result.route = route
     result.coverage = (ana.question_type == "coverage")
     result.lex_terms = list(search_terms)
@@ -1779,6 +1843,24 @@ def hybrid_search(
         log.warning("语义通道异常，按现状降级: %s", _exc)
         semantic_released = []
 
+    if (not accepted and not lex_ids and not codes and _min_corrob > 1
+            and ana.question_type not in SEMANTIC_EXCLUDE_QTYPES
+            and config.get_bool("SEARCH", "allow_semantic_only", False)):
+        candidate = _short_note(db, embedder, query, vec_pairs, info, _sem_floor, _min_corrob == 2)
+        if candidate:
+            note, supported = candidate
+            if supported:
+                # 按语义来源标记，归因判断仍不会使用这类短笔记。
+                cid = vec_pairs[0][0]
+                entry = fused[cid]
+                entry.update(_reason="short-note+text", _match_mode="semantic-only")
+                accepted.append((cid, entry))
+                rejected[:] = [it for it in rejected if it["chunk_id"] != cid]
+                semantic_released.append(cid)
+                result.route = route = route + "+short-note"
+            else:
+                result.related = note
+
     if debug is not None:
         _sem_on = bool(config.get_bool("SEARCH", "allow_semantic_only", False))
         _sem_excluded = ana.question_type in SEMANTIC_EXCLUDE_QTYPES
@@ -1811,12 +1893,8 @@ def hybrid_search(
         result.route = f"{route}+no-lexical-hit"
         result.counts = {"fts_candidates": len(lex_ids), "vec_candidates": len(vec_ids),
                          "fused": len(fused), "parents": 0}
-        if (not lex_ids and not codes and _min_corrob > 1
-                and ana.question_type not in SEMANTIC_EXCLUDE_QTYPES
-                and config.get_bool("SEARCH", "allow_semantic_only", False)):
-            result.related = _related_note(db, embedder, query, vec_pairs, info, _sem_floor)
-            if result.related is not None:
-                return result
+        if result.related is not None:
+            return result
         result.warnings.append(t(
             "未找到字面匹配：知识库中没有出现查询实词的内容"
             "（已避免用语义相近但无关的文档冒充引用来源）"))
