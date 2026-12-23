@@ -449,9 +449,10 @@ def _offline_guide(root: Path, *, standard=False) -> None:
     path = root / "START_HERE.txt"
     original = path.read_text("utf-8-sig")
     before = original[:original.index("激活并配置模型后")]
-    if standard:
-        before = before.replace("解压后进入 installer 文件夹，双击 install.bat，等它跑完。",
-                                "在解压后的根目录双击「安装 Kavira.bat」，确认位置后点「开始安装」。")
+    edition = "Kavira 标准版" if standard else "Kavira 完整离线版"
+    before = before.replace("Kavira 轻量版", edition)
+    # Only the base package needs the note about installing a separate chat model.
+    before = before[:before.index("轻量版内置 E5")] + before[before.index("卸载前请先安全退出"):]
     after = original[original.index("资料存在哪、会不会丢"):]
     path.write_text(intro + before + after, encoding="utf-8-sig")
     manual = root / "User-Manual-ZH.txt"
