@@ -103,6 +103,31 @@ class ChatChecks(unittest.TestCase):
             cloud.assert_not_called()
             self.assertIn("重试", str(tail))
 
+    def test_wrong_document_cannot_supply_a_sensitive_value(self):
+        for query, other, target in [
+            ("云雾学堂入场密码是什么？", "南楼会议入场密码为 TEST-90。", "云雾学堂发放电子票。"),
+            ("北山商店的电话是多少？", "南山商店电话 010-00000000。", "北山商店周一休息。"),
+            ("黄叶讲座门票多少钱？", "白鸽讲座门票 90 元。", "黄叶讲座门票在西门领取。"),
+        ]:
+            with self.subTest(query=query):
+                sent, reply = self.run_chat(query, fake_result(other, target))
+                self.assertFalse(sent)
+                self.assertIn("资料不足", reply["answer"])
+                self.assertNotIn(other, str(reply["references"]))
+
+    def test_partial_name_alone_is_not_a_match_for_named_contact(self):
+        sent, _ = self.run_chat("河畔公园的电话是多少？", fake_result("河畔宾馆联系电话 010-00000000。"))
+        self.assertFalse(sent)
+
+    def test_right_document_only_reaches_model(self):
+        other = "南楼会议入场密码为 TEST-90。"
+        correct = "北楼会议入场密码为 TEST-73。"
+        sent, reply = self.run_chat("请问北楼会议入场密码是什么？", fake_result(other, correct))
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("TEST-90", sent[0])
+        self.assertIn("TEST-73", sent[0])
+        self.assertEqual([r["parent_id"] for r in reply["references"]], ["p2"])
+
     def test_only_the_prompt_window_can_support_the_answer(self):
         config.update({"AI": {"inject_per_parent_chars": "80"}}, persist=False)
         sent, _ = self.run_chat("球拍多少钱？", fake_result("球拍在这里。" + "长资料" * 100 + "售价30元。"))

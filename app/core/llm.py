@@ -232,6 +232,30 @@ _FACT_CHECKS = (
 )
 
 
+def _fact_sources(query: str, parents: list[dict]) -> list[dict]:
+    """具体字段有明确对象时，先按对象筛选，避免用同类记录的值补空。"""
+    if not parents or search_mod.identifiers(query):
+        return parents  # 编号由检索层和 _missing_fact 单独校验
+    match = next((m for q, _ in _FACT_CHECKS if (m := q.search(query))), None)
+    if not match:
+        return parents
+    prefix = re.sub(r"^(?:请问|请查|查询|帮我查一下)[，, ]*", "", query[:match.start()])
+    explicit = "的" in prefix
+    prefix = prefix.split("的", 1)[0].strip()
+    if (prefix in {"这个", "那个", "商品", "产品", "物品", "价格", "请查一下"}
+            or not re.fullmatch(r"[\u3400-\u9fff]{2,24}", prefix)
+            or re.search(r".+[和与及或].+", prefix)):
+        return parents
+    # 只在连续前缀有字面支撑时保留其最长匹配，忽略“会议密码”等字段本身的重合。
+    texts = [(p.get("title") or "") + "\n" + p["content"] for p in parents]
+    minimum = len(prefix) if explicit else 2
+    for n in range(len(prefix), minimum - 1, -1):
+        scoped = [p for p, text in zip(parents, texts) if prefix[:n] in text]
+        if scoped:
+            return scoped
+    return []
+
+
 def _missing_fact(query: str, passages: list[str]) -> bool:
     checks = [value for question, value in _FACT_CHECKS if question.search(query)]
     if not checks:
@@ -731,6 +755,7 @@ class Gateway:
         current = search_mod.revision_intent(query) == "current"
         parents = [p for p in visible if not (current and search_mod.superseded(p["content"]))]
         expired_only = bool(visible and not parents)
+        parents = _fact_sources(query, parents)
         result = replace(result, parents=parents)
         if provider in ("api", "ollama"):
             passages = list(self._passages(query, result))
