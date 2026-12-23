@@ -817,7 +817,8 @@ function applyStatus(st) {
   cE.textContent = vecOK ? t("本地智能搜索：可用") : t("本地智能搜索：仅关键词");
   cE.className = "chip " + (vecOK ? "on" : "warn");
 
-  const aiLabel = ai.resolved === "ollama" && ai.generation_check === "failed" ? t("不可用")
+  const aiLabel = ai.builtin?.active ? ({starting:"正在启动", loading:"正在加载", ready:"内置 Qwen 已就绪", failed:"加载失败"}[ai.builtin.phase] || "正在准备")
+    : ai.resolved === "ollama" && ai.generation_check === "failed" ? t("不可用")
     : ({ ollama: t("本地模型"), api: t("云端"), offline: t("尚未配置"), error: t("不可用") }[ai.resolved] || ai.provider_mode || "—");
   cA.textContent = t("AI 对话：{0}", aiLabel);
   // 悬停说明「为什么是当前状态」—— offline 时尤其要给 reason（如「该模型不支持对话」），
@@ -848,6 +849,19 @@ function applyStatus(st) {
 function renderAIGuide(d, vecOK) {
   const ai = d.ai || {};
   const mode = ai.provider_mode;
+  const b = ai.builtin;
+  $("#aiRetry").hidden = !(b?.active && b.phase === "failed");
+  if (b?.active) {
+    const label = {starting:"正在启动本地服务", loading:"正在加载内置 Qwen", ready:"内置 Qwen 已就绪", failed:"内置模型加载失败"};
+    const pending = ["starting", "loading"].includes(b.phase);
+    $("#aiCapabilities").textContent = [S.licenseOK ? "已激活" : "未激活", vecOK ? "检索可用" : "仅关键词检索",
+      (label[b.phase] || "正在准备") + (pending ? "（" + b.elapsed + " 秒）" : "")].join(" · ");
+    $("#aiAdvice").textContent = b.phase === "ready"
+      ? (S.licenseOK ? "可以离线提问。点击回答中的 [1] 核对原文。" : "模型已通过本地测试。激活后即可离线提问。")
+      : (b.phase === "failed" ? (b.reason || "请释放内存后重试。") : "首次加载可能需要几分钟，无需另装软件。")
+        + " 保存和搜索可用，问答暂时只显示原文摘录。";
+    return;
+  }
   const status = {
     no_runtime: ai.local_endpoint === false ? t("无法连接所配置的服务，请核对地址")
       : ai.runtime_detected ? t("已安装 Ollama，请打开并刷新") : t("未检测到 Ollama，请先安装并打开"),
@@ -873,6 +887,16 @@ function renderAIGuide(d, vecOK) {
   }
   $("#aiAdvice").textContent = advice.join(" ");
 }
+
+$("#aiRetry").onclick = async () => {
+  const btn = $("#aiRetry");
+  btn.disabled = true;
+  try {
+    await api("/api/ai/test", {method:"POST", body:JSON.stringify({target:"builtin"})});
+    await pollStatus(false);
+  } catch (e) { toast("重试失败，请重新启动 Kavira。"); }
+  finally { btn.disabled = false; }
+};
 
 $("#aiSetup").onclick = async () => {
   await switchTab("settings");
@@ -999,7 +1023,8 @@ async function pollStatus(loop, probe) {
     // 常规轮询不带 probe —— 后端会在缓存过期后自动重探（最多 60s 一次）。
     const st = await api("/api/status" + (probe ? "?probe=1" : ""));
     applyStatus(st);
-    if (loop) setTimeout(() => pollStatus(S.ready), S.ready ? 15000 : 900);
+    const preparing = ["starting", "loading"].includes((st.data || st).ai?.builtin?.phase);
+    if (loop) setTimeout(() => pollStatus(true), !S.ready ? 900 : preparing ? 1200 : 10000);
   } catch (e) {
     setTimeout(() => pollStatus(loop), 1500);
   }
@@ -2771,7 +2796,10 @@ function cfgGroup(g, cfg) {
     '<div class="frow"><label>' + esc(t(f.label)) + "</label></div>" +
     cfgControl(g.sec, f, cfgVal(cfg, g.sec, f.key)) +
     (f.tip ? '<div class="tip">' + esc(t(f.tip)) + "</div>" : "") + "</div>").join("");
-  const help = g.test === "ai" ? '<details id="localSetup"><summary>' + esc(t("配置本地 AI")) +
+  const help = g.bundled ? '<details id="localSetup"><summary>完整离线版使用说明</summary>' +
+    '<p>首次使用保留自动模式即可。问答页显示就绪后，激活即可离线提问。无需另装 Ollama 或选择模型。</p>' +
+    '<p>要切换回自己的服务，请选择「只用本地 Ollama」，保存后刷新模型列表。要关闭内置模型并释放内存，请选择「纯离线，不调用 AI」并保存。</p></details>'
+    : g.test === "ai" ? '<details id="localSetup"><summary>' + esc(t("配置本地 AI")) +
     '</summary><ol><li>' + esc(t("已有服务可跳过。否则，联网后复制下方网址到浏览器，下载安装并打开 Ollama。")) +
     ' <code>ollama.com/download/windows</code></li><li>' +
     esc(t("在 Ollama 中选择本地对话模型并下载。请先核对体积和内存要求，避免选择云端模型。")) +
@@ -2800,6 +2828,14 @@ async function loadConfig() {
   const common = [], advanced = [];
   CFG_SCHEMA.forEach(g => {
     g.fields.forEach(f => seen.add(g.sec + "." + f.key));
+    if (g.sec === "AI" && (r.builtin_available || cfg.AI?.provider === "builtin")) {
+      g = {...g, bundled: !!r.builtin_available,
+        desc: r.builtin_available ? "已随包安装 Qwen2.5 7B。内置模式仅在本机运行。下方服务地址和模型选择用于外部 Ollama。" : "当前未安装内置模型，请切换 AI 模式。",
+        fields: g.fields.map(f => f.key === "provider" ? {...f,
+          options:[...f.options, ["builtin","仅用内置 Qwen（离线）"]],
+          tip:"自动模式保留已配置的模型或服务。配置密钥后可能向云端发送问题和资料，使用内置模式可关闭问答的云端回退。"} :
+          f.key === "ollama_chat_model" ? {...f,label:"外部 Ollama 对话模型",tip:"内置模式无需设置此项。"} : f)};
+    }
     (g.common ? common : advanced).push(cfgGroup(g, cfg));
   });
   // config.ini 里存在但 schema 未覆盖的键 —— 兜底渲染，保证保存时不丢。
@@ -2816,7 +2852,13 @@ async function loadConfig() {
 
   $("#cfgForm").innerHTML = common.join("");
   $("#cfgAdvanced").innerHTML = advanced.join("") + extra.join("");
-  await refreshOllamaModels();
+  if (r.builtin_active) {
+    $$(".ollama-sel").forEach(sel => {
+      if (!sel.value && sel.options[0]) sel.options[0].textContent = "未选外部模型";
+      const hint = sel.closest(".ollama-ctl").parentElement.querySelector(".ollama-hint");
+      if (hint) hint.textContent = "内置问答不使用外部模型列表。";
+    });
+  } else await refreshOllamaModels();
 }
 
 /* 「恢复默认设置」：把表单填回出厂默认值（**不落盘**，用户再点「保存配置」才生效）。

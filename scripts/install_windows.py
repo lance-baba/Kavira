@@ -472,6 +472,30 @@ def _copy_to_staging(payload: Path, staging: Path) -> None:
     emb_src = payload / "embedding"
     if emb_src.is_dir():
         shutil.copytree(emb_src, staging / "resources" / "embedding")
+    local_ai = payload / "local-ai"
+    if local_ai.is_dir():
+        specs = json.loads((staging / "app/core/offline_payload.json").read_text("utf8"))
+        needed = sum(v["size"] for v in specs.values())
+        if shutil.disk_usage(staging).free < needed + 16 * 1024 * 1024:
+            raise OSError("剩余空间不足，请至少为模型再腾出 5 GB。")
+        dest = staging / "resources/local-ai"
+        print("[install] 正在复制内置 Qwen 和运行时（约 4.8 GB）…", flush=True)
+        shutil.copytree(local_ai, dest)
+        print("[install] 正在检查写入的模型文件…", flush=True)
+        integrity = _load_integrity()
+        for name, spec in specs.items():
+            if integrity.sha256_file(dest / name) != spec["sha256"]:
+                raise ValueError(f"写入校验失败 {name}")
+
+
+def _retain_settings(old_app: Path, staging: Path) -> None:
+    """Upgrade only. Preserve the installed user's settings inside the local transaction."""
+    cfg = old_app / "config.ini"
+    if not (old_app / "app/launcher.py").is_file() or not cfg.is_file():
+        return
+    if cfg.is_symlink() or cfg.resolve().parent != old_app.resolve():
+        raise ValueError("原配置为外部链接，请先备份并检查配置。")
+    shutil.copyfile(cfg, staging / "config.ini")
 
 
 def _write_launcher(app_dir: Path, library_target: Path) -> None:
@@ -867,6 +891,8 @@ def install(release_root: Path, app_target: Path, library_target: Path,
            desktop_dir: Path | None = None) -> int:
     release_root = Path(release_root)
     # 0) 介质完整性 —— 必须在任何写操作之前（否则可能出现「坏文件 + 半覆盖 App」）
+    if (release_root / "payload/local-ai").is_dir():
+        print("[install] 正在校验完整离线包及模型，请稍候…", flush=True)
     check = verify_release(release_root)
     if not check.ok:
         fail_media(check.failures)
@@ -886,6 +912,8 @@ def install(release_root: Path, app_target: Path, library_target: Path,
     try:
         # 1) staging
         _copy_to_staging(payload, staging)
+        if had_old:
+            _retain_settings(app_target, staging)
         _write_launcher(staging, library_target)
         _verify_staging(staging)
 

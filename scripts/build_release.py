@@ -353,8 +353,67 @@ def _build_info(root: Path, platform: str, rt_ok: bool,
     return info
 
 
+def stage_local_ai(dist_root: Path, source: Path) -> dict:
+    """Only the frozen CPU distribution. Never enumerate a user's model store for redistribution."""
+    if not source.is_dir() or source.is_symlink():
+        raise ValueError("需要独立的离线模型资源目录")
+    specs = json.loads((REPO / "app/core/offline_payload.json").read_text("utf8"))
+    target = dist_root / "payload/local-ai"
+    target.mkdir(parents=True, exist_ok=False)
+    for rel, spec in specs.items():
+        path = source / rel
+        if (not path.is_file() or path.resolve() != source.resolve() / rel or
+                path.stat().st_size != spec["size"]):
+            raise ValueError(f"离线组件缺失或大小错误 {rel}")
+        dest = target / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, dest)
+        if _sha256_file(dest) != spec["sha256"]:
+            raise ValueError(f"离线组件校验失败 {rel}")
+    notice = REPO / "vendor/licenses/local-ai-THIRD-PARTY.txt"
+    if not notice.is_file() or notice.stat().st_size < 100000:
+        raise ValueError("缺少离线组件许可声明")
+    shutil.copyfile(notice, target / "THIRD-PARTY.txt")
+    shutil.copyfile(notice, dist_root / "LICENSES" / notice.name)
+    return dict(model="qwen2.5:7b-instruct", quantization="Q4_K_M", ollama="0.30.6",
+                device="cpu", files=len(specs), bytes=sum(x["size"] for x in specs.values()),
+                notices_sha256=_sha256_file(notice))
+
+
+def _offline_guide(root: Path) -> None:
+    intro = """Kavira 完整离线版 · Windows x64
+
+1. 请先完整解压，再打开 installer 文件夹，双击 install.bat。
+   建议使用 SSD 和至少 16 GB 内存。压缩包、解压目录及安装目录同盘时请预留 16 GB。
+   单个模型文件超过 4 GB，请使用 NTFS 或 exFAT。不要直接在压缩包内启动。
+2. 按提示完成安装，双击桌面快捷方式。激活后无需另装 Ollama 或下载模型。
+3. 在笔记页保存一段文字，等问答页显示“内置 Qwen 已就绪”，再提出问题。
+   例如保存“读书会在松树下集合。”，提问“读书会在哪里集合？”，点 [1] 核对原文。
+4. 首次加载可能需要几分钟。此时可以保存、搜索、核对原文。若失败，先关闭
+   占用内存的程序再点“重试加载”。需要释放内存时，在设置中选择纯离线并保存。
+5. 升级保留原有设置。要使用随包模型，在设置中选“仅用内置 Qwen（离线）”并保存。
+   内置问答和默认 E5 检索均在本机运行。已有云端或自定义向量设置请单独核对。
+   升级前先备份资料库，退出旧程序。程序和资料库分别存放，请勿删除资料目录。
+   随包许可见 LICENSES/local-ai-THIRD-PARTY.txt，安装后见 resources/local-ai/THIRD-PARTY.txt。
+
+"""
+    path = root / "START_HERE.txt"
+    original = path.read_text("utf-8-sig")
+    before = original[:original.index("激活并配置模型后")]
+    after = original[original.index("资料存在哪、会不会丢"):]
+    path.write_text(intro + before + after, encoding="utf-8-sig")
+    manual = root / "User-Manual-ZH.txt"
+    body = manual.read_text("utf-8-sig")
+    body = body.replace("程序本体约 250 MB", "完整离线版约 5 GB")
+    body = body.replace("要用 AI 对话，需要本机已安装 Ollama，或准备一个云端 AI 接口",
+                        "本版已包含本地模型和运行时。下文手动配置仅适用于外部模型。")
+    body = body.replace("激活并配置模型后", "激活并等待内置模型就绪后")
+    body = body.replace("AI 对话需要额外配置一个模型。", "请先检查内置模型加载状态与所选模式。")
+    manual.write_text(intro + body, encoding="utf-8-sig")
+
+
 def build(platform: str, output: Path, strict: bool = False,
-          lang: str = "both", *, make_zip: bool = False) -> Path:
+          lang: str = "both", *, make_zip: bool = False, local_ai: Path | None = None) -> Path:
     """构建发布包。
 
     ``lang == "both"``（默认）→ 先 zh 后 en 各建一次，返回**最后一个**（en）的发布根；
@@ -366,20 +425,23 @@ def build(platform: str, output: Path, strict: bool = False,
     from app.version import APP_VERSION
 
     # 双语构建须在写入第一个包前检查全部目标。历史介质与本次输出不能混装。
-    roots = [output / f"Kavira-v{APP_VERSION}-{platform}-{one}" for one in langs]
+    if local_ai is not None and (lang != "zh" or platform != "win-x64"):
+        raise ValueError("完整离线版限 Windows x64 中文包")
+    suffix = "-offline" if local_ai is not None else ""
+    roots = [output / f"Kavira-v{APP_VERSION}-{platform}-{one}{suffix}" for one in langs]
     for root in roots:
         targets = [root, root.with_name(root.name + ".zip")] if make_zip else [root]
         for target in targets:
             if target.exists() or target.is_symlink():
                 _fail_build(f"OUTPUT_EXISTS：保留已有文件 {target}。请用 --output 指定新的输出目录。")
     for one, root in zip(langs, roots):
-        _build_one(root, platform, strict, one)
+        _build_one(root, platform, strict, one, local_ai=local_ai)
     if make_zip:
         _zip_packages(roots)
     return roots[-1]
 
 
-def _build_one(dist_root: Path, platform: str, strict: bool, lang: str) -> Path:
+def _build_one(dist_root: Path, platform: str, strict: bool, lang: str, local_ai: Path | None = None) -> Path:
     dist_root.mkdir(parents=True, exist_ok=False)
     rt_ok = _stage_payload(dist_root)
     if not rt_ok:
@@ -420,6 +482,9 @@ def _build_one(dist_root: Path, platform: str, strict: bool, lang: str) -> Path:
     else:
         # 仓库未声明嵌入能力：不打印「未随包」告警（那是契约缺失导致的误报）
         info = _build_info(dist_root, platform, rt_ok, None, lang=lang)
+    if local_ai is not None:
+        info["local_ai"] = stage_local_ai(dist_root, local_ai)
+        _offline_guide(dist_root)
     ri.write_build_info(dist_root, info)
 
     # 3) RELEASE_MANIFEST → 4) SHA256SUMS（同一套枚举，单一出口）
@@ -609,7 +674,8 @@ def _zip_packages(roots: list[Path]) -> list[Path]:
                             if f.lower().endswith((".pyc", ".pyo")):
                                 continue
                             p = Path(base) / f
-                            z.write(p, p.relative_to(d.parent))
+                            method = zipfile.ZIP_STORED if "local-ai" in p.relative_to(d).parts else zipfile.ZIP_DEFLATED
+                            z.write(p, p.relative_to(d.parent), compress_type=method)
                             n += 1
             except BaseException:
                 stream.close()
@@ -631,11 +697,12 @@ def main() -> int:
                          "开发模式缺 runtime 仍可构建")
     ap.add_argument("--lang", choices=["zh", "en", "both"], default="both",
                     help="发布包语言：zh / en 各出一个发布根，both（默认）两个都出")
+    ap.add_argument("--local-ai", type=Path, help="独立 CPU 资源目录；指定后构建完整离线版")
     ap.add_argument("--zip", action="store_true", dest="do_zip",
                     help="构建完成后把每个发布根压成同名 .zip（放在输出目录同级）")
     args = ap.parse_args()
     build(args.platform, Path(args.output).resolve(),
-          strict=args.strict, lang=args.lang, make_zip=args.do_zip)
+          strict=args.strict, lang=args.lang, make_zip=args.do_zip, local_ai=args.local_ai)
     return 0
 
 

@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Iterator
 
-from . import config, net_util, search as search_mod
+from . import bundled_ai, config, net_util, search as search_mod
 from .db import Database
 from .i18n import DeferredMsg, render, t
 from .log_util import get_logger
@@ -367,21 +367,33 @@ class Gateway:
     def __init__(self, db: Database | None = None, embedder=None) -> None:
         self.db = db
         self.embedder = embedder
+        self.builtin = None
         self.state = GatewayState()
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     @property
+    def using_builtin(self):
+        return bool(self.builtin and bundled_ai.want_builtin())
+
+    def sync_builtin(self):
+        if self.builtin:
+            if self.using_builtin:
+                self.builtin.start()
+            else:
+                self.builtin.stop()
+
+    @property
     def ollama_host(self) -> str:
+        if self.using_builtin:
+            return self.builtin.host
         return net_util.normalize_base(config.get_str("AI", "ollama_host", "http://127.0.0.1:11434"))
 
     @property
     def ollama_model(self) -> str:
-        """用户选定的本地对话模型。
-
-        **没有默认值**：产品尚未拍板推荐任何模型，Core 不得替用户预设一个 ——
-        新安装时它必须是空串，由用户在设置页从本机已装模型里选。
-        """
+        """内置模型独立于用户选择的外部模型，不修改其配置。"""
+        if self.using_builtin:
+            return bundled_ai.MODEL
         return config.get_str("AI", "ollama_chat_model", "")
 
     @property
@@ -433,6 +445,8 @@ class Gateway:
         ⚠ 「健康」仅表示 `/api/tags` 可访问，**不代表可以对话** ——
         是否可对话由 :meth:`ai_readiness` 判断。
         """
+        if self.using_builtin:
+            return self.builtin.phase == "ready"
         now = time.time()
         with self._lock:
             fresh = (now - self.state.ollama_checked_at) < HEALTH_TTL
@@ -449,6 +463,10 @@ class Gateway:
         一次成功的调用同时被视作健康探测，会刷新 60s 健康缓存。
         传入自定义 *host* 时只探测该地址，不污染默认主机的缓存。
         """
+        if self.using_builtin and not host:
+            # Do not put the private runtime's tag into the external model selector.
+            return {"available": False, "host": "", "models": [],
+                    "detail": "请先切换到外部 Ollama 并保存，再刷新模型列表。"}
         base = net_util.normalize_base(host or self.ollama_host)
         available, models, detail = self._probe_tags(
             6.0, host=base, update_cache=(host is None)
@@ -473,6 +491,21 @@ class Gateway:
         状态面板/问答会永远停在「未在线」，直到用户手动点「测试」。
         `probe=True`（显式刷新 / ?probe=1）绕过缓存现场重探。
         """
+        mode = config.get_str("AI", "provider", "auto").lower()
+        if self.using_builtin or mode == "builtin":
+            snap = (self.builtin.snapshot() if self.builtin else
+                    dict(active=True, phase="failed", elapsed=0, reason="缺少内置模型，请安装完整离线版或切换 AI 模式。"))
+            ok = snap["phase"] == "ready"
+            failed = snap["phase"] == "failed"
+            reason = snap["reason"] or ("内置模型已就绪" if ok else "内置模型正在准备，请稍候")
+            return dict(builtin=snap, state=STATE_READY if ok else STATE_NO_RUNTIME,
+                        reason=reason, chat_ready=ok, runtime_detected=bool(self.builtin),
+                        local_endpoint=True, generation_check="passed" if ok else "failed" if failed else "untested",
+                        ollama_available=ok, ollama_probed=True, ollama_detail=reason,
+                        installed_models=[bundled_ai.MODEL] if ok else [], installed_model_count=int(ok),
+                        selected_model=bundled_ai.MODEL, selected_model_installed=ok,
+                        selected_model_capabilities=["completion"] if ok else [],
+                        provider_mode=mode, api_key_configured=bool(self.api_key), cloud_api_configured=False)
         self.ollama_status(force=probe)
         with self._lock:
             probed = self.state.ollama_checked_at > 0
@@ -540,13 +573,20 @@ class Gateway:
         }
 
     def _record_generation(self, target, ok):
+        if self.using_builtin and target == (self.builtin.host, bundled_ai.MODEL):
+            if not ok:
+                self.builtin.generation_failed()
+            return
         with self._lock:
             self.state.checked_target = target
             self.state.generation_check = "passed" if ok else "failed"
 
     def test_ollama(self, model: str | None = None) -> dict:
         """真实跑一次对话探针，验证模型真的可用（而不只是进程活着）。"""
-        name = (model or self.ollama_model).strip()
+        if self.using_builtin and self.builtin.phase != "ready":
+            self.builtin.start()
+            return {"ok": False, "target": "ollama", "detail": "内置模型正在准备，请稍后再测试。"}
+        name = self.ollama_model if self.using_builtin else (model or self.ollama_model).strip()
         if not name:
             return {
                 "ok": False,
@@ -554,7 +594,8 @@ class Gateway:
                 "detail": "尚未选择本地对话模型 —— 请先在「设置 → AI → 本地对话模型」"
                           "里从本机已安装的模型中选择一个",
             }
-        info = self.list_ollama_models()
+        info = (self.list_ollama_models(host=self.builtin.host) if self.using_builtin
+                else self.list_ollama_models())
         if not info["available"]:
             return {"ok": False, "target": "ollama", "detail": info["detail"]}
 
@@ -652,7 +693,7 @@ class Gateway:
         ready = self.ai_readiness()
         state, reason = ready["state"], ready["reason"]
 
-        if mode == "ollama":
+        if mode in ("ollama", "builtin") or self.using_builtin:
             if ready["chat_ready"]:
                 return "ollama", []
             return "offline", [f"本地 Ollama 未就绪（{reason}），本次为纯离线检索回答"]
@@ -686,13 +727,13 @@ class Gateway:
         ``provider=ollama`` 是用户明确「只走本地」，失败**绝不转云端** → offline；
         只有 ``auto`` 才允许在配置了 api_key 时回落云端 API。
         """
-        if config.get_str("AI", "provider", "auto").lower() == "ollama":
+        if self.using_builtin or config.get_str("AI", "provider", "auto").lower() in ("ollama", "builtin"):
             return "offline"
         return "api" if self.api_key else "offline"
 
     def _ollama_fail_notice(self) -> str:
         mode = config.get_str("AI", "provider", "auto").lower()
-        if mode == "ollama":
+        if mode in ("ollama", "builtin") or self.using_builtin:
             return "本地 Ollama 调用失败，本次为纯离线检索回答（未转云端）"
         return "本地 Ollama 调用失败，已自动降级"
 
@@ -761,14 +802,33 @@ class Gateway:
             parts.insert(0, "【阅读要求】问活动联络或协调时，优先用同一活动现行通知中的协调人、"
                          "联系人等明确角色回答。沿用原文职务和姓名并标注出处，不另行推断其他职务。")
         codes = search_mod.identifiers(query)
-        if (len(codes) == 1 and re.search(r"什么|哪[个件台种]|啥", query)
+        object_query = False
+        if len(codes) == 1:
+            # Closed item lookup, never convert a missing property into an item answer.
+            intent = re.sub(r"\s+", "", query.lower()).replace(next(iter(codes)), "")
+            object_query = bool(re.fullmatch(
+                r"(?:请问)?(?:编号|单号|编码|标号|标签)?(?:所|对应的?)?"
+                r"(?:送修|检修|修理|维修|修|登记|领取|借出|归还|保管)?的?"
+                r"(?:物品|设备|机器|工具|东西|产品|器材)?(?:是|为|对应)?"
+                r"(?:什么|哪[个件台种]|啥)(?:物品|设备|机器|工具|东西|产品|器材)?[？?。]?", intent))
+        if (object_query
                 and any(search_mod.identifiers(clause) == codes and
-                        re.search(r".{1,40}的.{0,8}(?:编号|单号|序号|号码|编码)(?:是|为|[：:]|\s)", clause)
+                        re.search(r"(?:.{1,40}的.{0,8}(?:编号|单号|序号|号码|编码|登记号)(?:是|为|[：:]|\s)"
+                                  r"|(?:编号|标号|标签|编码|登记号)(?:是|为|[：:])?\s*[A-Za-z0-9_-]+\s*的[\u4e00-\u9fff])",
+                                  clause)
                         for clause in re.split(r"[。，；！？\n]", visible))):
             parts.insert(0, "【阅读要求】原文直接写明某物的编号时，可反向按该编号查出对应物品。"
                          "问物品时直接答出原文的完整物品名称和引用。不得推断未写明的故障、价格或其他属性。")
+        else:
+            object_query = False
         parts.append("【当前问题】")
         parts.append(query)
+        if object_query:
+            parts.append("这是按编号查物品名称的摘录任务。原文若有唯一对应关系，只输出物品名称"
+                         "（保留原文修饰词）和引用角标，不复述编号，不追加解释。否则说明资料不足。")
+        if re.search(r"(?<!每)(?:周|星期)[一二三四五六日天]", visible) and not re.search(
+                r"每[个逢]?(?:周|星期)|每逢|定期|逐周", visible):
+            parts.append("时间按原文逐字引用。没有写重复频率，不能增加“每”字或推断为例行安排。")
         if rewrite:
             parts.append(f"请用一句话引用原文里关于「{rewrite}」的规定或安排，保留限定条件和引用编号。")
         return "\n".join(parts)
@@ -782,6 +842,8 @@ class Gateway:
         """
         if config.get_str("AI", "provider", "auto").lower() in ("offline", "none", "local"):
             return ""                      # 用户主动选择纯离线，不需要解释
+        if self.using_builtin:
+            return ""  # resolve_provider 已提示准备状态
         if self.api_key:
             return ""                      # 云端可用却没走通：上游已有专门 notice
         try:
@@ -1220,7 +1282,7 @@ class Gateway:
         """入库增强只使用本机 Ollama。没有可用本地模型时跳过摘要。"""
         host = self.ollama_host
         if (not prompt or not net_util.is_local_host(host)
-                or config.get_str("AI", "provider", "auto").lower() not in ("auto", "ollama")):
+                or config.get_str("AI", "provider", "auto").lower() not in ("auto", "ollama", "builtin")):
             return ""
         try:
             provider, _ = self.resolve_provider()

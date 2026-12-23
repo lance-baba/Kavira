@@ -102,6 +102,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(400)
             self.end_headers()
             return
+        # Drain the POST before closing HTTP/1.0. On Windows an unread body can
+        # reset even a successful response (WSAECONNABORTED, 10053).
+        length = int(self.headers.get("Content-Length", "0"))
+        if len(self.rfile.read(length)) != length:
+            self.send_error(400)
+            return
         if p == "/slowheaders":
             time.sleep(3.0)                      # 模拟「模型正在加载」：响应头迟迟不来
             self.send_response(200)

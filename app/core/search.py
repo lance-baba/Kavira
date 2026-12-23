@@ -1649,6 +1649,61 @@ _EXPENSE = {
 }
 
 
+def _hours(value: str, unit: str) -> int | None:
+    """Compare only unambiguous whole days/hours. Never round or infer working days."""
+    if unit not in ("天", "小时", "自然日"):
+        return None
+    digits = "一二三四五六七八九"
+    value = value.replace("两", "二")
+    if re.fullmatch("[1-9][0-9]?", value):
+        n = int(value)
+    elif re.fullmatch(f"[{digits}]", value):
+        n = digits.index(value) + 1
+    elif re.fullmatch(f"[{digits}]?十[{digits}]?", value):
+        a, b = value.split("十")
+        n = (digits.index(a) + 1 if a else 1) * 10 + (digits.index(b) + 1 if b else 0)
+    else:
+        return None
+    return n if unit == "小时" else n * 24
+
+
+def _event_scope(q: str, body: str) -> str:
+    """Recover colloquial event questions only with a single, explicit same-clause rule."""
+    clauses = [c.strip() for c in re.split(r"[。；，！？\n]", body) if c.strip()]
+    venues = {"科普展览": "科技馆", "科学展览": "科技馆", "美术展": "美术馆"}
+    match = re.fullmatch(r"(?:想|要|打算)?(?:去|参观|逛)?(图书馆|科技馆|博物馆|美术馆|展览馆|体育馆|"
+                         r"科普展览|科学展览|美术展)(?:是|在)?(?:星期几|周几|哪天|哪一天|几时|什么时候)"
+                         r"(?:不再?|不会|没|是否)?(?:开门|开放|闭馆|休馆|休息|接待)", q)
+    if match and re.search(r"不|没开|闭馆|休馆|休息", q):
+        venue = venues.get(match[1], match[1])
+        rows = [c for c in clauses if re.search(r"闭馆|休馆|停止接待|暂停开放|不开门|不开放|休息", c)]
+        if (len(rows) == 1 and rows[0].startswith(venue)
+                and re.search(r"(?:星期|周)[一二三四五六日天]", rows[0])):
+            return venue + " 闭馆 停止接待 开放时间"
+    if re.fullmatch(r"(?:拍完照|拍完照片|照完相|照完像|拍摄后|拍摄结束后?)"
+                    r"(?:要|需要|等|要等)?(?:多少天|几天|多久)(?:后)?(?:才|就)?(?:能|可以)?"
+                    r"(?:拿到|收到|领取|取到)(?:修好的|修过的|精修的?|修完的)(?:电子)?(?:图|照片|相片|图片|成片)", q):
+        rows = [c for c in clauses if re.search(r"精修|修图|修好", c)]
+        if (len(rows) == 1 and not re.search(r"未|不|另|预[约计]", rows[0])
+                and re.search(r"(?:拍摄|拍照|摄影).{0,10}(?:天|日|小时)后.{0,18}"
+                              r"(?:提供|交付|发送|领取|取).{0,8}(?:精修|修好)", rows[0])
+                and len(_MEASURE.findall(rows[0])) == 1):
+            return "拍摄结束后 精修照片 交付时间"
+    if re.fullmatch(r"(?:(?:忘了|忘记|没|未)(?:领|取|领取|取走)的)?(?:快件|快递|包裹|邮件)"
+                    r"(?:(?:未|没|忘记)(?:取|领|领取|取走))?(?:超过|过了|超出)"
+                    r"[一二两三四五六七八九十]+(?:天|小时)(?:后)?(?:会)?(?:怎么办|怎样|怎么样|如何处理|怎么处理)", q):
+        rows = [c for c in clauses if re.search(r"快件|快递|包裹|邮件", c)]
+        if len(rows) == 1 and re.fullmatch(
+                r"(?:快递|快件|包裹|邮件)(?:逾期|滞留|未取|未领取|保存|存放)超过"
+                r"[0-9一二两三四五六七八九十]+(?:小时|天|自然日)(?:后)?(?:会|将|自动|按).+", rows[0]):
+            asked, stated = _MEASURE.findall(q), _MEASURE.findall(rows[0])
+            if len(asked) == len(stated) == 1:
+                hours = _hours(*asked[0])
+                if hours and hours == _hours(*stated[0]):
+                    return "快递包裹 未领取 滞留超过时限 处理规定"
+    return ""
+
+
 def scoped_paraphrase(query: str, text: str) -> str:
     q = re.sub(r"^(请问|想问一下)[，, ]*", "", query.strip().rstrip("?？。"))
     body = re.sub(r"(?m)^#.*$", "", text)
@@ -1675,7 +1730,7 @@ def scoped_paraphrase(query: str, text: str) -> str:
         if re.search(r"(?:^|[。\n，；]|" + concept + r"(?:活动)?)(?:集合|会合|碰头)"
                      r"(?:点|地点|位置)?(?:在|是|为|[：:])[^，。；\n？?]{2,40}(?=[，。；\n]|$)", body):
             return concept + " 集合地点"
-    return ""
+    return _event_scope(q, body)
 
 
 def _confirm_paraphrase(db, embedder, query, text, cid, floor, debug):

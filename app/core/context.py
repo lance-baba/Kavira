@@ -8,6 +8,8 @@ from __future__ import annotations
 import os
 import threading
 import time
+from pathlib import Path
+from . import bundled_ai
 from dataclasses import dataclass, field
 
 from .db import SCHEMA_VERSION  # noqa: E402
@@ -242,7 +244,10 @@ class AppContext:
             #    在这之前先把「Ollama 静默自启动」丢到后台 —— 它会（若需要）拉起
             #    ollama serve 并刷新健康缓存；本步不阻塞，拿到的可能是「未在线」，
             #    随后前端轮询会自然收敛到真实状态。
-            if probe_ollama:
+            self.gateway.builtin = bundled_ai.discover(Path(__file__).resolve().parents[2] / "resources/local-ai")
+            if probe_ollama and self.gateway.using_builtin:
+                self.gateway.sync_builtin()
+            elif probe_ollama and config.get_str("AI", "provider", "auto") != "builtin":
                 threading.Thread(target=self._autostart_ollama, daemon=True).start()
             try:
                 _prov, _warns = self.gateway.resolve_provider()
@@ -251,7 +256,7 @@ class AppContext:
                 log.debug("预解析 AI 提供方失败: %s", exc)
 
             # 8) 后台健康探测（异步，不阻塞首屏）
-            if probe_ollama:
+            if probe_ollama and not self.gateway.using_builtin and config.get_str("AI", "provider", "auto") != "builtin":
                 threading.Thread(
                     target=lambda: self.gateway.ollama_status(force=True), daemon=True
                 ).start()
@@ -328,6 +333,8 @@ class AppContext:
                     paths.bind_index_db(None)
                 db_mod._db = None
                 self.db = None
+            if self.gateway and getattr(self.gateway, "builtin", None):
+                self.gateway.builtin.stop()
             self.gateway = None
             self.embedder = None
             log.info("应用上下文已关闭")
@@ -404,7 +411,7 @@ class AppContext:
                 "state", "reason", "chat_ready", "ollama_available", "ollama_probed",
                 "installed_models", "installed_model_count", "selected_model",
                 "selected_model_installed", "selected_model_capabilities",
-                "cloud_api_configured", "runtime_detected", "generation_check", "local_endpoint",
+                "cloud_api_configured", "runtime_detected", "generation_check", "local_endpoint", "builtin",
             ) if k in ready
         }
 
@@ -484,7 +491,7 @@ class AppContext:
             resolved_now = "offline"
         elif mode == "api":
             resolved_now = "api" if has_key else "error"
-        elif mode == "ollama":
+        elif mode in ("ollama", "builtin") or readiness.get("builtin"):
             resolved_now = "ollama" if readiness.get("chat_ready") else "offline"
         elif readiness.get("chat_ready"):
             resolved_now = "ollama"
@@ -515,7 +522,7 @@ class AppContext:
                 "provider_mode": mode,
                 # ⚠ ollama_healthy 只表示「/api/tags 可访问」，不代表能对话；
                 #   能否对话看 state / chat_ready（A4.1 契约）。
-                "ollama_healthy": bool(gw_state and gw_state.ollama_healthy),
+                "ollama_healthy": readiness.get("ollama_available", bool(gw_state and gw_state.ollama_healthy)),
                 "ollama_detail": render(gw_state.ollama_detail) if gw_state else "",
                 "api_key_configured": bool(config.get_str("AI", "api_key", "")),
                 # 「AI 对话」顶栏标签必须是**按当前配置与就绪状态实时算**的结果。

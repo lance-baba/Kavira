@@ -28,7 +28,10 @@ def handle_get(h: "Handler", path: str) -> bool:
                 if redact_mod.is_secret_key(_k):
                     _items[f"{_k}_set"] = bool(config.get_str(_sec, _k, ""))
     # 附带内置默认值，供设置页「恢复默认设置」按钮填回表单（默认值无密钥，无需脱敏）。
-    h._send_json({"code": 200, "data": masked, "defaults": config.defaults()})
+    gateway = getattr(getattr(h, "ctx", None), "gateway", None)
+    h._send_json({"code": 200, "data": masked, "defaults": config.defaults(),
+                  "builtin_active": bool(getattr(gateway, "using_builtin", False)),
+                  "builtin_available": bool(getattr(gateway, "builtin", None))})
     return True
 
 
@@ -43,5 +46,8 @@ def handle_post(h: "Handler", path: str) -> bool:
             "设置未保存，已暂停云端请求。请检查磁盘空间和写入权限后重新保存，重启仍会使用原设置。"
         )}, 500)
         return True
+    gateway = getattr(getattr(h, "ctx", None), "gateway", None)
+    if getattr(gateway, "builtin", None):
+        gateway.sync_builtin()
     h._send_json({"code": 200, "message": t("配置已保存"), "data": redact_mod.mask_config(updated)})
     return True

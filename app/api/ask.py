@@ -46,7 +46,11 @@ def ai_test(h: "Handler") -> None:
     if h.ctx.gateway is None:
         h._send_json({"code": 503, "message": t("服务尚未初始化完成")}, 503)
         return
-    if target == "ollama":
+    if target == "builtin":
+        if h.ctx.gateway.using_builtin:
+            h.ctx.gateway.sync_builtin()
+        result = {"ok": h.ctx.gateway.using_builtin, "target": target}
+    elif target == "ollama":
         result = h.ctx.gateway.test_ollama(str(body.get("model") or "") or None)
     elif target == "api":
         result = h.ctx.gateway.test_api()
