@@ -28,7 +28,10 @@ def chat_completions(h: "Handler") -> None:
 
     h._sse_start()
     try:
-        for frame in h.ctx.gateway.stream_chat(query, history):
+        options = {}
+        if body.get("mode") in ("quick", "literal"):
+            options = {"mode": body["mode"], "offset": body.get("offset", 0)}
+        for frame in h.ctx.gateway.stream_chat(query, history, **options):
             if not h._sse_write(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"):
                 break
     except Exception as exc:  # noqa: BLE001

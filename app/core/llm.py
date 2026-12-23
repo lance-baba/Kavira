@@ -859,11 +859,14 @@ class Gateway:
         return "本地 Ollama 调用失败，已自动降级"
 
     # ------------------------------------------------------------------
-    def retrieve(self, query: str) -> search_mod.SearchResult:
+    def retrieve(self, query: str, *, quick=False) -> search_mod.SearchResult:
         top_k = config.get_int("AI", "top_k_parents", 5)
         cands = config.get_int("AI", "recall_candidates", 20)
+        if not quick:
+            top_k, cands = max(top_k, 20), max(cands, 100)
         return search_mod.hybrid_search(
-            self.db, self.embedder, query, top_k_parents=top_k, candidates=cands
+            self.db, self.embedder, query, top_k_parents=top_k, candidates=cands,
+            diversify=not quick
         )
 
     @staticmethod
@@ -879,6 +882,12 @@ class Gateway:
             total_budget = max(total_budget,
                                config.get_int("AI", "inject_total_chars_coverage", 4000))
 
+        if result.mode == "summary":
+            per_limit = max(per_limit, 760)
+            total_budget = max(total_budget, 5200)
+            # Share the budget so the first long file cannot consume all the room.
+            if result.parents:
+                per_limit = min(per_limit, max(120, total_budget // len(result.parents) - 55))
         from . import collections
         hidden = collections.trash_ids()
         used = 0
@@ -904,6 +913,10 @@ class Gateway:
         if schedule:
             passages = [(p, head, _event_dates(body)) for p, head, body in passages]
         parts = ["【资料片段】"]
+        if result.mode == "summary" and len(passages) > 1:
+            parts.insert(0, "【综合回答】逐份核对与问题直接相关的资料，分点列出不同事实和适用条件。"
+                         "相同事实合并并标出各自依据，冲突分别说明，每项紧跟真实的[编号]。"
+                         "不为凑数引用无关资料，不声称已查遍全库。")
         parts.extend(head + body for _, head, body in passages)
         if len(parts) == 1:
             parts.append("（检索无命中，知识库中暂无与该问题相关的切片）")
@@ -985,18 +998,32 @@ class Gateway:
         return (f"本地 AI 模型尚未配置（{ready['reason']}）：本次为纯离线检索回答，"
                 "知识库检索与引用均不受影响。")
 
-    def stream_chat(self, query: str, history: list[dict] | None = None) -> Iterator[dict]:
+    def stream_chat(self, query: str, history: list[dict] | None = None, *,
+                    mode="summary", offset=0) -> Iterator[dict]:
         """产出 SSE 数据帧字典：references → delta* → done / error。"""
         query = (query or "").strip()
         if not query:
             yield {"type": "error", "message": "问题不能为空"}
             return
 
-        provider, warns = self.resolve_provider()
+        literal = mode == "literal"
+        if literal and len(query) > 200:
+            yield {"type": "error", "message": "全文查找请使用不超过 200 字的关键词。"}
+            yield {"type": "done"}
+            return
+        provider, warns = ("offline", []) if literal else self.resolve_provider()
         self.state.last_provider = provider
 
         try:
-            result = self.retrieve(query)
+            if literal:
+                result = search_mod.literal_page(self.db, query, offset)
+            elif mode == "quick" or provider == "api" or (
+                    provider == "ollama" and (not net_util.is_local_host(self.ollama_host)
+                                              or self._degrade_target() == "api")):
+                # A configured remote fallback must not receive an expanded local context.
+                result = self.retrieve(query, quick=True)
+            else:
+                result = replace(self.retrieve(query), mode="summary")
         except Exception as exc:  # noqa: BLE001
             log.error("检索失败: %s", exc)
             self.state.last_provider = "offline"
@@ -1008,10 +1035,14 @@ class Gateway:
         hidden = collections.trash_ids()
         # 本轮快照：过滤后按 parent_id 重新编号，避免引用仍指向原始排名。
         visible = [p for p in result.parents if p.get("doc_id") not in hidden]
-        current = search_mod.revision_intent(query) == "current"
+        current = not literal and search_mod.revision_intent(query) == "current"
         parents = [p for p in visible if not (current and search_mod.superseded(p["content"]))]
         expired_only = bool(visible and not parents)
-        parents = _fact_sources(query, parents)
+        # Literal search displays original matches only, without interpreting a claim.
+        if not literal:
+            parents = _fact_sources(query, parents)
+        if mode == "quick" and provider == "offline":
+            parents = parents[:3]
         if provider == "ollama" and self.using_builtin:
             parents = _scope_expense(query, parents)
         result = replace(result, parents=parents)
@@ -1026,14 +1057,14 @@ class Gateway:
                       for i, p in enumerate(parents, 1) if p["parent_id"] in by_parent]
         result = replace(result, parents=parents, references=references,
                          counts={**result.counts, "parents": len(parents)})
-        missing_fact = bool(parents) and _missing_fact(query, evidence)
+        missing_fact = not literal and bool(parents) and _missing_fact(query, evidence)
 
         # ---- 选择性归因守卫（只覆盖 causal / event / responsibility）----
         # PASS_THROUGH 时 rq.route != ROUTE_GUARD → 下面完全不介入，**字节级保持原行为**；
         # 且这里只做一次正则解析，不额外检索、不调模型、不加网络依赖。
         rq = analyze_relation(query)
         guard = None
-        if rq.route == ROUTE_GUARD:
+        if not literal and rq.route == ROUTE_GUARD:
             try:
                 # T3.5 安全加固（R1 误归因回潮的结构性防线）：**语义-only 证据不得参与归因裁决**。
                 # 即便某篇「语义沾边」文档被语义通道放行进引用，它也**永远不能**把
@@ -1080,6 +1111,7 @@ class Gateway:
         meta = {
             "type": "meta", "provider": provider, "route": result.route,
             "counts": result.counts, "warnings": warns + result.warnings,
+            "shown_documents": len({r.doc_id for r in result.references}),
             "terms": hl_terms[:12],
         }
         if guard is not None:
@@ -1102,7 +1134,7 @@ class Gateway:
         if (no_evidence or missing_fact or expired_only or
                 (guard is not None and not guard.allow_relation_claim)):
             meta["kind"] = "insufficient"
-        unmatched = codes and not codes.issubset(search_mod.identifiers(" ".join(
+        unmatched = not literal and codes and not codes.issubset(search_mod.identifiers(" ".join(
             f"{p.get('title', '')} {p.get('content', '')}" for p in result.parents)))
         if unmatched:
             meta["kind"] = "insufficient"
@@ -1125,6 +1157,12 @@ class Gateway:
             message = (t("资料不足，仅找到已失效的记录，无法确认当前安排。") if expired_only
                        else t("资料不足，检索到的片段没有明确给出所问的值。下方资料仅供核对。"))
             yield {"type": "delta", "content": message}
+            yield {"type": "done"}
+            return
+
+        if no_evidence and literal:
+            yield {"type": "delta", "kind": "excerpt",
+                   "content": "已索引正文中没有匹配的原文。请缩短关键词，或等待索引完成后重试。"}
             yield {"type": "done"}
             return
 
@@ -1244,7 +1282,7 @@ class Gateway:
             yield {"type": "notice", "message": "云端 API 调用失败，已降级为纯离线检索回答"}
 
         # 纯离线：先说清「为什么没有 AI」，再给检索结果（绝不伪装成模型生成）
-        notice = self.offline_notice()
+        notice = "" if literal else self.offline_notice()
         if notice:
             yield {"type": "notice", "message": notice}
         for frame in self._offline_answer(query, result):
@@ -1393,20 +1431,30 @@ class Gateway:
 
         yield {
             "type": "delta",
-            "content": "**本地搜索结果**（未调用生成式 AI，以下均为知识库原文摘录）：\n",
+            "content": ("**全文查找**（按原词匹配已索引正文，仅供核对，不判断事实或时效）\n"
+                        if result.mode == "literal" else
+                        "**本地搜索结果**（未调用生成式 AI，以下均为知识库原文摘录）：\n"),
         }
         # UX-2：只对**实际参与词法检索**的词高亮（拿不到就退回查询实词）
         terms = list(getattr(result, "lex_terms", None) or []) or search_mod.content_terms(query)
-        # UX-3：默认最多展示 Top 3（需要更多请进资料正文查看，不新增搜索 UI）
-        for idx, p in enumerate(result.parents[:3], start=1):
-            body = self._offline_excerpt(p.get("content") or "", query, terms, limit=300)
-            body = _highlight(body, terms)
+        from . import collections
+        limit = 300 if result.mode == "quick" else 760
+        # Do not turn bracketed numbers or Markdown fences in source text into citations.
+        def plain(value):
+            return value.replace("[", "［").replace("`", "｀").replace("\x01", "").replace("\x02", "")
+
+        for idx, p in enumerate(result.parents, start=1):
+            if p.get("doc_id") in collections.trash_ids():
+                yield {"type": "error", "message": "资料已变动，请重试。"}
+                return
+            body = self._offline_excerpt(p.get("content") or "", query, terms, limit=limit)
+            body = _highlight(plain(body), terms)
             # UX-1：来源用 display_source（导入文件→源文件名；剪藏/笔记→标题）
             src = p.get("display_source") or p.get("title") or ""
             sim = f"，相似度 {p['similarity']:.3f}" if p.get("similarity") else ""
             yield {
                 "type": "delta",
-                "content": f"\n### [^{idx}] {src}{sim}\n\n{body}\n",
+                "content": f"\n### [^{idx}] {plain(src)}{sim}\n\n{body}\n",
             }
         yield {
             "type": "delta",
