@@ -752,6 +752,13 @@ function mdToHtml(src, refs) {
   const refsArr = (refs || []).filter(Boolean);
   const byId = {};
   refsArr.forEach(r => { byId[String(r.id)] = r; });
+  // Expand a model's range only if every number is a source in this answer.
+  text = text.replace(/\[(\d{1,3})\s*[-–—]\s*(\d{1,3})\]/g, (raw, lo, hi) => {
+    const start = Number(lo), end = Number(hi);
+    if (start < 1 || end <= start || end - start >= refsArr.length) return raw;
+    const ids = Array.from({length:end-start+1}, (_, i) => start+i);
+    return ids.every(id => byId[id]?.path) ? ids.map(id => "[" + id + "]").join("") : raw;
+  });
   // 合写引用仅在每个编号都有本轮出处时拆分，避免把无效组合伪装成有效来源。
   text = text.replace(/\[\^?(\d+(?:[ \t]*[,，][ \t]*\d+)+)\]/g, (m, group) => {
     const ids = group.match(/\d+/g);
@@ -1058,16 +1065,66 @@ function renderStream(bub) {
   $("#chatScroll").scrollTop = $("#chatScroll").scrollHeight;
 }
 
-async function send() {
+function sourceIndex(bub, query, mode, refs) {
+  const info = bub._meta;
+  if (!info) return;
+  const counts = info.counts || {};
+  const bar = document.createElement("div");
+  bar.className = "source-index";
+  const summary = document.createElement("span");
+  summary.className = "hint";
+  if (mode === "literal") {
+    const range = refs.length ? " · 第 " + (counts.offset + 1) + "–" + (counts.offset + refs.length) + " 段" : "";
+    summary.textContent = "全文查找 · " + (counts.documents || 0) + " 份资料，" + (counts.matches || 0) + " 段匹配" + range;
+  } else {
+    summary.textContent = (mode === "quick" ? "快速问答" : "综合回答") +
+      " · 本轮检索选取 " + (info.shown_documents || 0) + " 份资料，" + refs.length + " 段原文";
+  }
+  bar.appendChild(summary);
+  // A navigator is separate from the model's factual citations.
+  for (const r of refs) {
+    const holder = document.createElement("span");
+    holder.innerHTML = mdToHtml("[" + r.id + "]", [r]);
+    const link = holder.querySelector(".cite");
+    if (link) {
+      link.tabIndex = 0;
+      link.setAttribute("role", "button");
+      link.setAttribute("aria-label", "查看原文 " + r.id + " " + (r.display_source || r.title || ""));
+      link.onkeydown = e => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); link.click(); }
+      };
+      bar.appendChild(link);
+    }
+  }
+  function action(label, next, offset = 0) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn";
+    btn.textContent = label;
+    btn.onclick = () => send({ query, mode: next, offset });
+    bar.appendChild(btn);
+  }
+  if (mode === "literal") {
+    if (counts.more) action("查看下一页", "literal", counts.offset + 20);
+  } else {
+    if (mode === "quick") action("展开综合回答", "summary");
+    if (query.length <= 200) action("按原词全文查找", "literal");
+  }
+  bub.prepend(bar);
+}
+
+async function send(repeat) {
   if (!S.licenseOK) { toast(t("问答需激活后使用（设置 → 产品授权）"), 3600); return; }
   const input = $("#chatInput");
-  const q = input.value.trim();
+  const q = repeat ? repeat.query : input.value.trim();
+  const mode = repeat ? repeat.mode : $("#answerMode").value;
+  const offset = repeat ? repeat.offset : 0;
   if (!q || S.busy) return;
   S.busy = true;
   $("#btnSend").disabled = true;
 
   pushMsg("user", mdToHtml(q));
-  input.value = "";
+  if (!repeat) input.value = "";
 
   S.full = ""; S.rendered = ""; S.holding = ""; S.refs = []; S.terms = [];
   S.turn = ++S.turnSeq;                // A：新的一轮，分配独立 turn id
@@ -1080,7 +1137,7 @@ async function send() {
     const resp = await fetch("/api/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Kavira-Lang": LANG },
-      body: JSON.stringify({ query: q, history: [] }),
+      body: JSON.stringify({ query: q, history: [], mode, offset }),
     });
     if (!resp.ok || !resp.body) throw new Error("HTTP " + resp.status);
 
@@ -1103,6 +1160,7 @@ async function send() {
     const [safe] = splitHold(S.full);
     const refs = bub._refs || [];
     bub.innerHTML = answerLabel(bub) + mdToHtml(S.full, refs) + (refs.length ? refsHtml(refs) : "");
+    sourceIndex(bub, q, mode, refs);
     if (bub._citationWarning) {
       const warning = document.createElement("p");
       warning.className = "alert warn";
@@ -1125,7 +1183,10 @@ async function send() {
     S.busy = false;
     $("#btnSend").disabled = !S.licenseOK;
     await pollStatus(false);
-    $("#chatScroll").scrollTop = $("#chatScroll").scrollHeight;
+    const scroller = $("#chatScroll");
+    if (bub.offsetHeight > scroller.clientHeight * 0.8) {
+      bub.parentElement.scrollIntoView({block: "start"});
+    } else scroller.scrollTop = scroller.scrollHeight;
   }
 }
 
@@ -1172,6 +1233,7 @@ function handleFrame(f, bub) {
     // 关键词高亮词：随本轮 bubble 保存（turn-scoped，旧轮点击不会串用新轮关键词）
     S.terms = f.terms || [];
     if (bub) {
+      bub._meta = f;
       bub._answerKind = f.kind || f.provider;
       bub._terms = S.terms;
       bub._related = f.related || null;
@@ -1181,6 +1243,11 @@ function handleFrame(f, bub) {
     // 「提供方 / 检索路由」这类内部术语不再展示 —— 用户只在意"是不是智能回答"，
     // 专业字段留给设置页「运行状态」自己去查。
     bub.innerHTML = mdToHtml(safe, bub._refs) + '<span class="pending-dot"></span>';
+  } else if (f.type === "summary_progress") {
+    const status = document.createElement("div");
+    status.className = "hint";
+    status.textContent = "正在整理资料 · 第 " + f.current + " / " + f.total + " 组";
+    bub.appendChild(status);
   } else if (f.type === "notice") {
     if (f.code === "citation_warning" && bub) bub._citationWarning = f.message;
     else toast("⚠ " + f.message, 3600);
@@ -3245,7 +3312,7 @@ document.addEventListener("click", async function (ev) {
     source_end_line: Number(chip.dataset.srcEnd) || 0,
     // claim：角标所在段落、角标**之前**的正文（turn-scoped）—— 用于在 region 内
     // 精确定位「这个角标支持的原文句」。绝不回查全局 refs / 不用整轮 query 代替。
-    claim: _claimTextOf(chip),
+    claim: chip.closest(".source-index") ? "" : _claimTextOf(chip),
   } : null;
   // 高亮词取**本 bubble 自己那一轮**（turn-scoped），不用全局最新一轮
   const bubble = chip.closest ? chip.closest(".bubble") : null;
@@ -3429,7 +3496,14 @@ function ddFinish() {
 
 /* ---------------------------- 绑定 ---------------------------- */
 $$(".tab").forEach(t => t.onclick = () => switchTab(t.dataset.tab));
-$("#btnSend").onclick = send;
+$("#btnSend").onclick = () => send();
+$("#answerMode").onchange = function () {
+  $("#modeHint").textContent = {
+    summary: "优先展示不同文件，点击数字核对原文",
+    quick: "优先查看最相关的资料",
+    literal: "输入关键词，逐页查看已索引正文中的连续匹配，不调用 AI"
+  }[this.value];
+};
 $("#chatInput").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });

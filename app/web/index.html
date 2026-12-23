@@ -54,6 +54,14 @@
             </div>
           </div>
         </div>
+        <div class="answer-modes">
+          <select id="answerMode" aria-label="回答方式">
+            <option value="summary" selected>综合回答</option>
+            <option value="quick">快速问答</option>
+            <option value="literal">全文查找</option>
+          </select>
+          <span class="hint" id="modeHint">优先展示不同文件，点击数字核对原文</span>
+        </div>
         <div class="composer">
           <textarea id="chatInput" class="grow" placeholder="向你的知识库提问…  (Enter 发送 / Shift+Enter 换行)" data-i18n-placeholder="向你的知识库提问…  (Enter 发送 / Shift+Enter 换行)"></textarea>
           <button class="btn primary" id="btnSend" data-i18n="发送">发送</button>

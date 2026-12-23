@@ -19,6 +19,9 @@ async function run() {
     box.innerHTML = w.renderForTest("来源[2, 1]、[1，2] 未知[1, 9]", refs);
     assert.deepEqual(Array.from(box.querySelectorAll(".cite"), x=>x.dataset.path), ["b.md","a.md","a.md","b.md"]);
     assert.ok(box.textContent.includes("[1, 9]"));
+    box.innerHTML = w.renderForTest("资料[1-2] 未知[1–3] 反向[2-1]", refs);
+    assert.deepEqual(Array.from(box.querySelectorAll(".cite"), x=>x.dataset.path), ["a.md","b.md"]);
+    assert.ok(box.textContent.includes("[1–3]") && box.textContent.includes("[2-1]"));
     console.log("PASS valid, missing and user-entered source numbers");
   } finally {dom.window.close();}
 }

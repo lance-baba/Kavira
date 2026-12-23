@@ -181,6 +181,11 @@
   }
   /* P0-4：语义-only 的行内角标 —— 保留可点击，用暖色区分「原文未出现你的原话」 */
   .cite.cite-sem{background:linear-gradient(135deg,#f59e0b,#d97706)}
+  .answer-modes,.source-index{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:8px 0}
+  .answer-modes select{width:auto;max-width:100%;font-size:13px;padding:5px 8px}
+  .source-index{border-bottom:1px solid var(--line);margin-bottom:10px}
+  .source-index .cite{vertical-align:baseline;cursor:pointer}
+  .source-index .btn{padding:4px 9px;font-size:12px}
   .composer{display:flex;gap:10px;align-items:flex-end;padding-top:12px;border-top:1px solid var(--line)}
   .composer textarea{min-height:46px;max-height:150px;resize:none}
 

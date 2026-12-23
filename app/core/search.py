@@ -90,6 +90,7 @@ class SearchResult:
     #: B3：概览/覆盖型问句 —— 提示词构造据此给「整节内容」更大的（有界）预算
     coverage: bool = False
     related: RelatedNote | None = None
+    mode: str = "quick"
 
 
 # --------------------------------------------------------------------------
@@ -1797,6 +1798,57 @@ def _short_note(db: Database, embedder, query: str, pairs: list[tuple[str, float
                        parent["source_start_line"], parent["source_end_line"]), supported
 
 
+def diverse_rows(rows):
+    """Keep each document's best hit first, without promoting semantic hints."""
+    seen, best, rest, semantic = set(), [], [], []
+    for row in rows:
+        doc = row[2]["doc_id"]
+        if row[1].get("semantic"):
+            semantic.append(row)
+        elif doc in seen:
+            rest.append(row)
+        else:
+            best.append(row)
+            seen.add(doc)
+    return best + rest + semantic
+
+
+def literal_page(db, query, offset):
+    """Local-only, literal substring lookup over indexed text, including short terms."""
+    size = 20
+    offset = offset if type(offset) is int and offset >= 0 else 0
+    hidden = collections.trash_ids()
+    result = SearchResult(query, "literal", lex_terms=[query], mode="literal")
+    # Only materialize IDs for counting. Fetch bodies only for the visible page.
+    rows = db.query("""SELECT p.doc_id,p.parent_id FROM parent_blocks p
+        JOIN documents d ON d.doc_id=p.doc_id
+        WHERE instr(lower(p.content),lower(?))>0
+        ORDER BY p.doc_id,p.ord,p.parent_id""", (query,))
+    hits = [r for r in rows if r["doc_id"] not in hidden]
+    page = hits[offset:offset+size]
+    blocks = _parent_rows(db, [r["parent_id"] for r in page])
+    for row in page:
+        pid, did = row["parent_id"], row["doc_id"]
+        p = blocks.get(pid)
+        if not p or p["doc_id"] != did or query.lower() not in p["content"].lower():
+            continue
+        title, path, display = _doc_row(db, did)
+        if not path:
+            continue
+        title = title or display or path
+        pos = p["content"].lower().find(query.lower())
+        cut = p["content"][max(0,pos-160):pos+len(query)+300]
+        result.parents.append(dict(p, parent_id=pid, path=path, title=title,
+                                   display_source=display or title, content=cut))
+        result.references.append(Reference(
+            len(result.parents)+1, title, path, cut[:320], pid, did, 0,
+            display_source=display or title, source_start_line=p["source_start_line"],
+            source_end_line=p["source_end_line"]))
+    result.counts = dict(documents=len({r["doc_id"] for r in hits}), matches=len(hits),
+                         offset=offset, parents=len(result.parents), more=len(hits)>offset+size)
+    return result
+
+
 def hybrid_search(
     db: Database,
     embedder,
@@ -1804,6 +1856,7 @@ def hybrid_search(
     top_k_parents: int = 5,
     candidates: int = 20,
     debug: dict | None = None,
+    diversify: bool = False,
 ) -> SearchResult:
     """Query Analysis → 多层词法召回 ∪ 向量召回 → Grounding → 父块重排（P0-2~P0-8）。"""
     query = (query or "").strip()
@@ -2125,6 +2178,8 @@ def hybrid_search(
         # 有章节续块时（点值+条件项型）只留 3 个其它块，把预算让给续块；
         # 没有续块时（同篇并列章节型，如「功能有哪些」）多留几个不同章节。
         rest_cap = 3 if cont_items else max(top_k_parents - 1, 5)
+        if diversify:
+            rest_cap = len(ranked)
         rest_items = [r for r in ranked[1:] if r[0] not in cont_pids][:rest_cap]
         ranked = [lead_item] + cont_items + rest_items
 
@@ -2171,7 +2226,9 @@ def hybrid_search(
         for i, row in zip(slots, ordered):
             ranked[i] = row
 
-    if ana.question_type != "coverage":
+    if diversify:
+        ranked = diverse_rows(ranked)[:top_k_parents]
+    elif ana.question_type != "coverage":
         ranked = ranked[:max(top_k_parents, 1)]
 
     if debug is not None:
