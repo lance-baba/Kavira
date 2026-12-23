@@ -221,7 +221,7 @@ def _query_window(text: str, query: str, limit: int) -> str:
 
 # 只处理明确索要具体值的问题。命中格式是必要条件，不证明数值归属于所问对象。
 _FACT_CHECKS = (
-    (re.compile(r"多少钱|多少元|(?:售价|价格|金额|价钱|费用)(?:是|为)?多少"),
+    (re.compile(r"多少钱|多少元|(?:售价|价格|单价|金额|价钱|费用)(?:是|为)?多少"),
      re.compile(r"(?:[￥¥$]\s*\d|[0-9零〇一二三四五六七八九十百千万两]+(?:\.\d+)?\s*(?:元|块钱|美元|港币|欧元)|免费|不收费|免收|无需付费)")),
     (re.compile(r"(?:电话|手机号|手机号码|电话号码|联系电话)(?:码)?(?:是|为)?(?:多少|几号|什么|哪个)"),
      re.compile(r"(?<!\d)(?:1[3-9]\d{9}|0\d{2,3}[- ]?\d{7,8}|400[- ]?\d{3}[- ]?\d{4}|(?:电话|热线|联系|座机)[：:为是\s]*\d{7,8})(?!\d)")),
@@ -236,7 +236,9 @@ def _fact_sources(query: str, parents: list[dict]) -> list[dict]:
     """具体字段有明确对象时，先按对象筛选，避免用同类记录的值补空。"""
     if not parents or search_mod.identifiers(query):
         return parents  # 编号由检索层和 _missing_fact 单独校验
-    match = next((m for q, _ in _FACT_CHECKS if (m := q.search(query))), None)
+    # 同类人员或楼层散落在多篇文档时，先选对象，再验字段，防止跨文档借值。
+    checks = _FACT_CHECKS + _DETAIL_CHECKS if len(parents) > 1 else _FACT_CHECKS
+    match = next((m for q, _ in checks if (m := q.search(query))), None)
     if not match:
         return parents
     prefix = re.sub(r"^(?:请问|请查|查询|帮我查一下)[，, ]*", "", query[:match.start()])
@@ -260,7 +262,7 @@ def _fact_sources(query: str, parents: list[dict]) -> list[dict]:
 _ROLE = r"(?:姓名|名字|司机|老师|教练|医生|主任|经理|负责人|联系人|讲解员|工作人员|指挥)"
 _DETAIL_CHECKS = (
     (re.compile(r"(?:在|位于|到|去)?(?:哪一?层楼?|几楼|第几层)"),
-     re.compile(r"(?:地下|地上|负|第)?[零〇一二三四五六七八九十百两0-9]+\s*(?:楼|层)|(?<![a-zA-Z0-9])[Bb]\d+层?(?![a-zA-Z0-9])")),
+     re.compile(r"(?:地下|地上|负|第)?[零〇一二三四五六七八九十百两0-9]+\s*(?:楼|层)|(?<![a-zA-Z0-9])[Bb]\d+层")),
     (re.compile(r"姓什么|姓啥|贵姓|" + _ROLE + r"(?:的)?(?:叫|是)什么名字"),
      re.compile(r"(?:姓(?![名氏])|姓氏(?:是|为|[：:])|" + _ROLE + r"(?:叫|是|为|[：:]))\s*"
                 r"(?!(?:未知|未定|不详|暂无|保密|待定|尚未|未公|没有|未提|未填|未留|未写|不知))"

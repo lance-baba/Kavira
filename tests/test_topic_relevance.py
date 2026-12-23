@@ -147,6 +147,30 @@ class TopicTests(unittest.TestCase):
         self.assertTrue(search.is_section_overview("音乐会怎么样？"))
         self.assertFalse(search.is_section_overview("推迟两天会怎么样？"))
 
+    def test_label_is_not_a_basement(self):
+        self.note("a", "B27 车站寄存柜，二十四小时开放。")
+        self.assertFalse(self.generated("车站寄存柜在哪层楼？"))
+        self.assertFalse(llm._missing_fact("在哪层楼？", ["在B2层。"]))
+
+    def test_unpriced_record_does_not_support_unit_price(self):
+        self.note("a", "文具采购清单含打印纸。")
+        self.assertFalse(self.generated("文具采购的单价是多少？"))
+
+    def test_name_must_come_from_the_relevant_record(self):
+        self.note("a", "工厂接待，司机每天轮换。")
+        self.note("b", "海港司机姓傅。")
+        self.assertFalse(self.generated("工厂司机姓什么？"))
+        self.assertTrue(self.generated("海港司机姓什么？"))
+
+    def test_opposite_directions_cannot_substitute_for_each_other(self):
+        self.note("a", "港东仪器 VF-057 温度为三度。")
+        self.note("b", "港西仪器 VF-057 温度为五度。")
+        self.assertFalse(self.generated("港南 VF-057 温度多少？"))
+        self.assertEqual([r.path for r in self.gw.retrieve("港西 VF-057 温度多少？").references],
+                         ["notes/b.md"])
+        self.assertEqual(len(self.gw.retrieve("港东和港西 VF-057 温度多少？").references), 2)
+        self.assertEqual(len(self.gw.retrieve("VF-057 温度多少？").references), 2)
+
     def test_explicit_person_and_floor_remain_available(self):
         self.note("a", "医务室主任是程曦。医务室位于二楼。")
         for q in ("医务室主任姓什么？", "医务室主任叫什么名字？", "医务室在哪一层楼？"):

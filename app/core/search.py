@@ -2005,13 +2005,18 @@ def hybrid_search(
         if scope:
             name, explicit = scope
 
+            # 同号、不同方位的站点未必写有“项目”二字。只对明确相反方位排除。
+            variants = {name[:i] + d + name[i + 1:]
+                        for i, c in enumerate(name) if c in "东西南北"
+                        for d in "东西南北" if d != c}
             matched, unmarked = [], []
             for row in ranked:
                 parent = row[2]
                 text = titles.get(parent["doc_id"], "") + "\n" + parent["content"]
                 if name in text:
                     matched.append(row)
-                elif not explicit and not re.search(r"[\u3400-\u9fff]{2}项目", text):
+                elif (not explicit and not re.search(r"[\u3400-\u9fff]{2}项目", text)
+                      and not any(other in text for other in variants)):
                     unmarked.append(row)
             ranked = matched + unmarked
 
