@@ -293,7 +293,8 @@ def _citation_notices(parts: list[str], refs: list[dict]) -> Iterator[dict]:
     """流结束后检查整段文本，避免跨帧角标被当成缺失。保留原始回答。"""
     if not refs or not parts:
         return
-    numbers = set(re.findall(r"\[\^?([0-9]+)\]", "".join(parts)))
+    groups = re.findall(r"\[\^?([0-9]+(?:[ \t]*[,，][ \t]*[0-9]+)*)\]", "".join(parts))
+    numbers = {n for group in groups for n in re.findall(r"[0-9]+", group)}
     valid = {str(r["id"]) for r in refs}
     if not numbers or not numbers.issubset(valid):
         yield {"type": "notice", "code": "citation_warning",

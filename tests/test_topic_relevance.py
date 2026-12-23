@@ -47,6 +47,16 @@ class TopicTests(unittest.TestCase):
             self.gw.chat_once(q, [])
             return send.called
 
+    def test_temporal_boundary_is_not_a_subject(self):
+        self.note("old", "星海讲座原定周二举行。")
+        self.note("new", "星海讲座改到周四举行。")
+        self.note("other", "借阅到期前请办理续借。")
+        q = "星海讲座延期前后分别是星期几？"
+        result = self.gw.retrieve(q)
+        self.assertEqual({p["path"] for p in result.parents}, {"notes/old.md", "notes/new.md"})
+        self.assertNotIn("续借", self.gw.build_prompt(q, result, []))
+        self.assertTrue(self.gw.retrieve("到期前如何续借？").references)
+
     def test_durations_are_not_the_subject(self):
         self.note("other", "浇花间隔两天。")
         self.assertFalse(self.generated("签收包裹超过两天会怎么样？"))

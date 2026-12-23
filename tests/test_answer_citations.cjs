@@ -15,6 +15,10 @@ async function run() {
     assert.ok(box.textContent.includes("[7]"));
     box.innerHTML=w.renderForTest("用户提问中有[1]");
     assert.equal(box.querySelectorAll(".cite").length,0);
+    const refs = [{id:1,path:"a.md"},{id:2,path:"b.md"}];
+    box.innerHTML = w.renderForTest("来源[2, 1]、[1，2] 未知[1, 9]", refs);
+    assert.deepEqual(Array.from(box.querySelectorAll(".cite"), x=>x.dataset.path), ["b.md","a.md","a.md","b.md"]);
+    assert.ok(box.textContent.includes("[1, 9]"));
     console.log("PASS valid, missing and user-entered source numbers");
   } finally {dom.window.close();}
 }

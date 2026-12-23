@@ -1767,6 +1767,12 @@ def hybrid_search(
     trim_cache: dict[str, bool] = {}
     scope_res = _resolve_terms(db, ana.scope, trim_cache, expand=False)
     target_res = _resolve_terms(db, ana.target, trim_cache, expand=True)
+    # 比较时间变化时，切词可能将实体末字与时间词首字拼成偶然命中。
+    # 只去掉跨越边界且没有独立出现的短词；保留别处出现的同形词和单独的检索词。
+    segments = re.split(r"(?=前后|之前|之后|以前|以后)", query)
+    if len(segments) > 1 and any(len(term) >= 3 and term in segments[0] for term in target_res):
+        target_res = [term for term in target_res if len(term) != 2 or term not in query
+                      or any(term in segment for segment in segments)]
     search_terms = list(dict.fromkeys(scope_res + target_res))
 
     if debug is not None:

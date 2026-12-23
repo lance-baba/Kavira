@@ -64,6 +64,12 @@ class DeliveryTests(unittest.TestCase):
                     self.assertNotIn("反向", prompt)
                     self.assertNotIn("同义", prompt)
 
+    def test_grouped_citation_validation_across_frames(self):
+        refs = [{"id": 1}, {"id": 2}]
+        check = llm._citation_notices
+        self.assertFalse(list(check(["记录[1,", " 2]"], refs)))
+        self.assertTrue(list(check(["有效[1]，混合[2，9]"], refs)))
+
     def test_archive_excludes_interpreter_cache(self):
         d = self.root / "candidate"
         (d / "__pycache__").mkdir(parents=True)

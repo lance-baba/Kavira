@@ -751,6 +751,11 @@ function mdToHtml(src, refs) {
   const refsArr = (refs || []).filter(Boolean);
   const byId = {};
   refsArr.forEach(r => { byId[String(r.id)] = r; });
+  // 合写引用仅在每个编号都有本轮出处时拆分，避免把无效组合伪装成有效来源。
+  text = text.replace(/\[\^?(\d+(?:[ \t]*[,，][ \t]*\d+)+)\]/g, (m, group) => {
+    const ids = group.match(/\d+/g);
+    return ids.every(id => byId[id] && byId[id].path) ? ids.map(id => "[" + id + "]").join("") : m;
+  });
   text = text.replace(/\[\^?(\d+)\]/g, (m, n) => {
     const ref = byId[String(n)];
     if (!ref || !ref.path) return m;  // 不存在的编号保留为原文，不绑定空链接
@@ -783,7 +788,7 @@ function splitHold(s) {
   if (i < 0) return [s, ""];
   const tail = s.slice(i);
   // 匹配结尾处「可能是角标但尚未闭合」的片段
-  if (/^\[\^?\d{0,3}$/.test(tail)) return [s.slice(0, i), tail];
+  if (/^\[\^?(?:\d{1,3}[ \t]*[,，][ \t]*)*\d{0,3}$/.test(tail)) return [s.slice(0, i), tail];
   return [s, ""];
 }
 
