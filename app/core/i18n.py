@@ -417,6 +417,12 @@ EN: dict[str, str] = {
     "查询词均为虚词或语气词，请补充实词（人名 / 术语 / 关键词）后再试":
         "The query consists only of function words; add content words "
         "(names / terms / keywords) and try again",
+    "资料不足，本地搜索没有找到相关内容。请换用具体的关键词，或在索引完成后重试。":
+        "No supporting passages were found. Try a more specific search or wait for indexing to finish.",
+    "检索失败，请检查资料库和索引状态后重试。":
+        "Search failed. Check the library and index status, then try again.",
+    "资料不足，无法确认答案。可以打开下方笔记核对原文。":
+        "There is not enough evidence to answer. Open the note below to check the original.",
     "未找到字面匹配：知识库中没有出现查询实词的内容（已避免用语义相近但无关的文档冒充引用来源）":
         "No literal match: no content in the library contains the query's content words "
         "(semantically similar but unrelated documents are not passed off as sources)",

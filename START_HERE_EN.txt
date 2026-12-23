@@ -66,6 +66,10 @@ Find Your Material
 Open Notes and type a keyword from the text. Click a result to read
 the original. Local search works before activation. For older notes,
 click Load more notes.
+With the local E5 model, Notes or Ask may show one short note marked
+"Possibly related". Open it to check the text. It is excluded from
+citations and answer generation. Try keywords from the source or add
+the project name if several projects use the same identifier.
 
 After activation and model setup, use Ask. Click citations such as [1]
 to check the source passage.

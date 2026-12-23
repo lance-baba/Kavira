@@ -166,6 +166,10 @@ passage to open the source. Notes search runs locally and uses lexical
 search when cloud embeddings are configured. Collections filter the list.
 Ask searches across collections. Browse Trash separately. The list loads
 500 notes at a time. Click Load more notes to browse older titles.
+With the local E5 model, Notes or Ask may show one short note marked
+"Possibly related". Open it to check the text. It is excluded from
+citations and answer generation. Try keywords from the source or add
+the project name if several projects use the same identifier.
 
 Once a note is open you can switch between three views:
 

@@ -29,6 +29,7 @@ def search(h: "Handler", q: dict) -> None:
                 "counts": res.counts,
                 "references": [r.__dict__ for r in res.references],
                 "warnings": res.warnings,
+                "related": vars(res.related) if res.related else None,
             },
         }
     )

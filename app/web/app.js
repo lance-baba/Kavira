@@ -39,6 +39,8 @@ const I18N_EN = {
   "发送": "Send",
   "到「笔记」页可免费搜索正文。使用问答请先到「设置 → 产品授权」激活。":
     "Search text for free in Notes. For Q&A, activate under Settings → Product License.",
+  "可能相关，点开核对原文": "Possibly related. Open to check the source",
+  "可能相关 · {0}": "Possibly related · {0}",
   "检索知识库…": "Searching the knowledge base…",
   "无法连接本地服务（Kavira 可能已退出）：": "Cannot reach the local service (Kavira may have exited): ",
   "请求失败：{0}": "Request failed: {0}",
@@ -995,6 +997,16 @@ async function send() {
     const [safe] = splitHold(S.full);
     const refs = bub._refs || [];
     bub.innerHTML = mdToHtml(S.full, refs) + (refs.length ? refsHtml(refs) : "");
+    if (!refs.length && bub._related) {
+      const note = bub._related;  // 只绑定本轮线索，不进入引用编号或下轮聊天记录
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn related-note";
+      button.textContent = t("可能相关 · {0}", note.title);
+      button.title = t("可能相关，点开核对原文");
+      button.onclick = () => openNoteByPath(note.path, note, ++NOTE_NAV_SEQ, []);
+      bub.appendChild(button);
+    }
   } catch (e) {
     bub.innerHTML = '<div class="alert err" style="margin:0">' + esc(t("请求失败：{0}", e.message)) + "</div>";
   } finally {
@@ -1046,7 +1058,10 @@ function handleFrame(f, bub) {
     (f.warnings || []).forEach(w => toast("⚠ " + w, 3600));
     // 关键词高亮词：随本轮 bubble 保存（turn-scoped，旧轮点击不会串用新轮关键词）
     S.terms = f.terms || [];
-    if (bub) bub._terms = S.terms;
+    if (bub) {
+      bub._terms = S.terms;
+      bub._related = f.related || null;
+    }
     const [safe] = splitHold(S.full);
     // 注意：必须带 bub._refs，否则 meta 帧重绘会丢掉角标的 data-* 身份（点不动）
     // 「提供方 / 检索路由」这类内部术语不再展示 —— 用户只在意"是不是智能回答"，
@@ -1496,14 +1511,14 @@ function renderNoteList() {
       const r = await api("/api/search?local_only=1&top_k=50&q=" + encodeURIComponent(kw));
       if (seq !== searchSeq) return;
       if (r.code !== 200) throw new Error(r.message);
-      paintNoteList(kw, cf, r.data.references || []);
+      paintNoteList(kw, cf, r.data.references || [], "", r.data.related);
     } catch (e) {
       if (seq === searchSeq) paintNoteList(kw, cf, [], t("正文检索失败"));
     }
   }, 260);
 }
 
-function paintNoteList(kw, cf, refs, hint = "") {
+function paintNoteList(kw, cf, refs, hint = "", related = null) {
   const inTrash = cf === "__trash__";
   // 回收站视图 vs 正常视图：正常视图永远不含已软删的笔记
   let list = noteCache.filter(n => isTrashed(n) === inTrash);
@@ -1514,7 +1529,8 @@ function paintNoteList(kw, cf, refs, hint = "") {
       || (n.title || "").toLowerCase().includes(kw) || (n.rel_path || "").toLowerCase().includes(kw));
   }
   const hits = new Map(), byId = new Map(noteCache.map(n => [n.doc_id, n]));
-  for (const ref of refs) {
+  const suggestion = !inTrash && !list.length && !refs.length && related;
+  for (const ref of suggestion ? [suggestion] : refs) {
     if (hits.has(ref.path) || isTrashed(ref)) continue;
     if (cf && !(collCache.membership[ref.doc_id] || []).includes(cf)) continue;
     hits.set(ref.path, ref);
@@ -1531,6 +1547,7 @@ function paintNoteList(kw, cf, refs, hint = "") {
       '<div class="m"><span>' + esc(n.rel_path) + "</span>" +
       (n.status === "partial_fallback" ? '<span class="pill warn">' + esc(t("快照")) + "</span>" : "") +
       (hit ? "" : "<span>" + esc(t("{0} 切片", n.chunks || 0)) + "</span>") + "</div>" +
+      (suggestion && hit ? '<div class="hint"><b>' + esc(t("可能相关，点开核对原文")) + "</b></div>" : "") +
       (hit ? '<div class="hint">' + esc(hit.snippet) + "</div>" : "") +
       (tags ? '<div class="tags">' + tags + "</div>" : "") +
       '<button class="more" title="' + attrEsc(t("更多操作")) + '">⋯</button>' +

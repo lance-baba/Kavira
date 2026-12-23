@@ -65,6 +65,18 @@ class Reference:
     match_mode: str = "lexical"
 
 
+@dataclass(frozen=True)
+class RelatedNote:
+    """供用户打开原文的线索。没有引用编号，也不属于问答上下文。"""
+    doc_id: str
+    path: str
+    parent_id: str
+    title: str
+    snippet: str
+    source_start_line: int
+    source_end_line: int
+
+
 @dataclass
 class SearchResult:
     query: str
@@ -77,6 +89,7 @@ class SearchResult:
     lex_terms: list[str] = field(default_factory=list)
     #: B3：概览/覆盖型问句 —— 提示词构造据此给「整节内容」更大的（有界）预算
     coverage: bool = False
+    related: RelatedNote | None = None
 
 
 # --------------------------------------------------------------------------
@@ -1506,6 +1519,69 @@ def identifiers(text: str) -> set[str]:
     return {m.group().lower() for m in _CODE.finditer(text or "")}
 
 
+# 数值型问句明确给出了单位时，纯语义近邻还须有对应量值。
+# 只检查原文，不使用路径、相似度或检索元数据推断数值。
+_UNIT = r"(工作日|自然日|小时|分钟|秒钟|秒|天|周|月|年|元|毫米|厘米|公里|米|千克|公斤)"
+_ASKED_UNIT = re.compile(r"(?:多少|几)(?:个)?" + _UNIT)
+_MEASURE = re.compile(
+    r"(?<!\d)(\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万半]+)\s*"
+    r"(?:个)?" + _UNIT
+)
+
+
+def _supported_units(units: set[str], content: str) -> bool:
+    """是引用的必要条件，不代表已证明实体和数值的对应关系。"""
+    found = set()
+    for value, unit in _MEASURE.findall(content):
+        if unit == "年" and re.fullmatch(r"(?:[12]\d{3}|[一二][〇零一二三四五六七八九]{3})", value):
+            continue  # 日历年份不能用作持续时长
+        found.add(unit)
+    return units.issubset(found)
+
+
+# 仅适用于当前本机 E5 的浏览建议。保持现有语义引用的门槛和旁证要求。
+_RELATED_FLOOR = 0.86
+_RELATED_MARGIN = 0.01
+
+
+def _related_note(db: Database, embedder, query: str, pairs: list[tuple[str, float]],
+                  info: dict, floor: float) -> RelatedNote | None:
+    """只在没有证据时复用向量排名。候选必须是完整的单切片文档。"""
+    from .relation_guard import analyze_relation
+
+    if (getattr(embedder, "source", "") != "local_onnx"
+            or getattr(getattr(embedder, "resource", None), "id", "") != "multilingual-e5-small-int8"
+            or not pairs or any(c.isdigit() for c in query)
+            or sum(c.isalnum() for c in query) < 4 or analyze_relation(query).needs_guard):
+        return None
+    cid, distance = pairs[0]
+    score = _sim_from_distance(distance)
+    if score is None or score < max(_RELATED_FLOOR, floor):
+        return None
+    if len(pairs) > 1:
+        runner_up = _sim_from_distance(pairs[1][1])
+        if runner_up is None or round(score - runner_up, 4) < _RELATED_MARGIN:
+            return None
+    ci = info.get(cid)
+    if not ci or not ci["parent_id"]:
+        return None
+    did, pid = ci["doc_id"], ci["parent_id"]
+    # KNN 返回一块不代表文档只有一块。利用 idx_chunks_doc，至多读取两行。
+    rows = db.query("SELECT chunk_id FROM chunks WHERE doc_id=? LIMIT 2", (did,))
+    if len(rows) != 1 or rows[0]["chunk_id"] != cid or did in collections.trash_ids():
+        return None
+    parent = _parent_rows(db, [pid]).get(pid)
+    if not parent or parent["doc_id"] != did or not parent["content"].strip():
+        return None
+    title, path, display = _doc_row(db, did)
+    if not path:
+        return None
+    text = parent["content"]
+    return RelatedNote(did, path, pid, display or title or path,
+                       _semantic_snippet(text, _real_anchor_terms(text)),
+                       parent["source_start_line"], parent["source_end_line"])
+
+
 def hybrid_search(
     db: Database,
     embedder,
@@ -1582,7 +1658,7 @@ def hybrid_search(
     info = _load_chunk_info(db, list(fused))
     lex_set = set(lex_ids)
     doc_cache: dict[str, str] = {}
-    title_codes: dict[str, set[str]] = {}
+    titles: dict[str, str] = {}
     accepted: list[tuple[str, dict]] = []
     rejected: list[dict] = []
     hidden = collections.trash_ids()
@@ -1596,8 +1672,8 @@ def hybrid_search(
             ttl, rel, disp = _doc_row(db, did)
             doc_cache[did] = " ".join(x for x in (ttl, disp, rel) if x)
             if codes:
-                title_codes[did] = identifiers(ttl)
-        if codes and codes.isdisjoint(identifiers(ci.get("content", "")) | title_codes.get(did, set())):
+                titles[did] = ttl
+        if codes and codes.isdisjoint(identifiers(ci.get("content", "") + " " + titles.get(did, ""))):
             continue  # 不进入语义兜底、归因或模型上下文
         is_lex = cid in lex_set
         ok, reason = _is_grounded(ci, target_res, scope_res, sim, doc_cache.get(did, ""),
@@ -1694,6 +1770,12 @@ def hybrid_search(
         result.route = f"{route}+no-lexical-hit"
         result.counts = {"fts_candidates": len(lex_ids), "vec_candidates": len(vec_ids),
                          "fused": len(fused), "parents": 0}
+        if (not lex_ids and not codes and _min_corrob > 1
+                and ana.question_type not in SEMANTIC_EXCLUDE_QTYPES
+                and config.get_bool("SEARCH", "allow_semantic_only", False)):
+            result.related = _related_note(db, embedder, query, vec_pairs, info, _sem_floor)
+            if result.related is not None:
+                return result
         result.warnings.append(t(
             "未找到字面匹配：知识库中没有出现查询实词的内容"
             "（已避免用语义相近但无关的文档冒充引用来源）"))
@@ -1729,11 +1811,14 @@ def hybrid_search(
     prows = _parent_rows(db, list(parent_acc))
     prows.update(_coverage_pr)
     ranked: list[tuple[str, dict, dict, float]] = []
+    asked_units = set(_ASKED_UNIT.findall(query))
     for pid, acc in parent_acc.items():
         pr = prows.get(pid)
         if not pr:
             continue
         content = pr["content"]
+        if acc["semantic"] and asked_units and not _supported_units(asked_units, content):
+            continue
         spath = pr["section_path"]
         lex = _lexical_relevance(content, query, search_terms, spath, idf)
         ans = _answer_type_bonus(content, spath, target_res, ana.question_type)
@@ -1795,6 +1880,23 @@ def hybrid_search(
         rest_items = [r for r in ranked[1:] if r[0] not in cont_pids][:rest_cap]
         ranked = [lead_item] + cont_items + rest_items
 
+    # 同一个编号可被不同项目复用。只解析结构明确的「限定词 编号」。
+    # 未明确说“项目”时只调整顺序，不把任意修饰词当成项目名。
+    if len(codes) == 1 and not result.coverage:
+        prefix = query[:_CODE.search(query).start()].strip()
+        qualifier = re.fullmatch(r"(?:请问|查询)?([\u3400-\u9fff]{2,12}?)(项目)?", prefix)
+        if qualifier and not re.search(r"(和|与|及|哪个|哪些|什么|所有|各个)", prefix):
+            name, explicit = qualifier.groups()
+
+            def matches_project(row):
+                parent = row[2]
+                return name in parent["content"] or name in titles.get(parent["doc_id"], "")
+
+            if explicit:
+                ranked = [row for row in ranked if matches_project(row)]
+            else:
+                ranked.sort(key=matches_project, reverse=True)
+
     if ana.question_type != "coverage":
         ranked = ranked[:max(top_k_parents, 1)]
 
@@ -1811,7 +1913,7 @@ def hybrid_search(
     if codes:
         # 章节扩展也不能把别的编号重新带回。
         ranked = [item for item in ranked if not codes.isdisjoint(
-            identifiers(item[2]["content"]) | title_codes.get(item[2]["doc_id"], set()))]
+            identifiers(item[2]["content"] + " " + titles.get(item[2]["doc_id"], "")))]
     references: list[Reference] = []
     parents: list[dict] = []
     for idx, (pid, acc, pr, score) in enumerate(ranked, start=1):

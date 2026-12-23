@@ -683,7 +683,10 @@ class Gateway:
             result = self.retrieve(query)
         except Exception as exc:  # noqa: BLE001
             log.error("检索失败: %s", exc)
-            result = search_mod.SearchResult(query=query, route="like")
+            self.state.last_provider = "offline"
+            yield {"type": "error", "message": t("检索失败，请检查资料库和索引状态后重试。")}
+            yield {"type": "done"}
+            return
 
         from . import collections
         hidden = collections.trash_ids()
@@ -753,6 +756,14 @@ class Gateway:
             meta["relation_target"] = rq.target
             meta["allow_relation_claim"] = guard.allow_relation_claim
             meta.update(guard.as_dict())
+        # 无证据时不向模型发送问题或历史记录，线索只供本轮查看。
+        no_evidence = not result.parents and not refs
+        if no_evidence:
+            meta["provider"] = "offline"
+            self.state.last_provider = "offline"
+            related = getattr(result, "related", None)
+            if related is not None and guard is None and related.doc_id not in hidden:
+                meta["related"] = vars(related)
         yield meta
 
         codes = search_mod.identifiers(query)
@@ -769,6 +780,13 @@ class Gateway:
         if guard is not None and not guard.allow_relation_claim:
             yield {"type": "delta",
                    "content": blocked_message(rq, guard) + evidence_hint(rq)}
+            yield {"type": "done"}
+            return
+
+        if no_evidence:
+            message = (t("资料不足，无法确认答案。可以打开下方笔记核对原文。") if "related" in meta
+                       else t("资料不足，本地搜索没有找到相关内容。请换用具体的关键词，或在索引完成后重试。"))
+            yield {"type": "delta", "content": message}
             yield {"type": "done"}
             return
 
@@ -1060,6 +1078,7 @@ class Gateway:
         refs: list[dict] = []
         provider = "offline"
         warnings: list[str] = []
+        related = None
         for frame in self.stream_chat(query, history):
             t = frame.get("type")
             if t == "delta":
@@ -1068,12 +1087,14 @@ class Gateway:
                 refs = frame.get("refs", [])
             elif t == "meta":
                 provider = frame.get("provider", "")
+                related = frame.get("related")
                 warnings.extend(frame.get("warnings", []))
             elif t in ("error", "notice"):
                 warnings.append(frame.get("message", ""))
         return {
             "answer": "".join(text_parts),
             "references": refs,
+            **({"related": related} if related else {}),
             "provider": provider,
             "warnings": warnings,
         }
