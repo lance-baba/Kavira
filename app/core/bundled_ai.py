@@ -167,7 +167,8 @@ class Builtin:
                     return
             self.started = time.monotonic()
             self.phase, self.reason = "starting", ""
-            self._cancel.clear()
+            # A late probe from an earlier instance must never publish readiness.
+            self._cancel = threading.Event()
             self.worker = threading.Thread(target=self._run, name="Kavira-local-AI", daemon=True)
             self.worker.start()
 
@@ -192,25 +193,12 @@ class Builtin:
                     sock.bind(("127.0.0.1", 0))
                     port = sock.getsockname()[1]
                 with _service(root, profile, port) as proc:
-                    deadline = time.monotonic() + 60
-                    while not self._cancel.is_set():
-                        if time.monotonic() > deadline or proc.poll() is not None:
-                            raise OSError("startup")
-                        try:
-                            version = _local(port, "/api/version")
-                            break
-                        except OSError:
-                            self._cancel.wait(.25)
-                    else:
+                    if not self._await_service(proc, port, digest):
                         return
-                    tags = _local(port, "/api/tags")["models"]
-                    if (proc.poll() is not None or version["version"] != VERSION or
-                            not any(t["name"] == MODEL and t["digest"] == digest for t in tags)):
-                        raise ValueError("unexpected service or model")
                     self.port, self.phase = port, "loading"
                     error = "模型加载失败，请关闭占用内存的程序后重试。"
                     # Keep shutdown responsive even if loading the weights takes minutes.
-                    warm = threading.Thread(target=self._warm, args=(port,), daemon=True)
+                    warm = threading.Thread(target=self._warm, args=(port, self._cancel), daemon=True)
                     warm.start()
                     while not self._cancel.wait(.25):
                         if self.phase == "failed":
@@ -224,15 +212,46 @@ class Builtin:
                 self.elapsed = time.monotonic() - self.started
                 self.reason, self.phase, self.port = error, "failed", 0
 
-    def _warm(self, port):
-        try:
-            reply = _local(port, "/api/chat", {
-                "model": MODEL, "messages": [{"role": "user", "content": "请只回复可用"}],
-                "think": False, "stream": False, "options": {"num_predict": 8, "temperature": 0}})
-            ok = bool(reply["message"]["content"].strip())
-        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
-            ok = False
-        if port == self.port and not self._cancel.is_set():
+    def _await_service(self, proc, port, digest):
+        deadline = time.monotonic() + 60
+        delay = .05
+        while not self._cancel.is_set():
+            if time.monotonic() >= deadline or proc.poll() is not None:
+                raise OSError("startup")
+            try:
+                version = _local(port, "/api/version")
+                if version["version"] != VERSION:
+                    raise ValueError("unexpected service")
+                tags = _local(port, "/api/tags")["models"]
+            except (OSError, http.client.HTTPException):
+                self._cancel.wait(delay)
+                delay = min(.5, delay * 2)
+                continue
+            if proc.poll() is not None or not any(
+                    t["name"] == MODEL and t["digest"] == digest for t in tags):
+                raise ValueError("unexpected service or model")
+            return not self._cancel.is_set()
+        return False
+
+    def _warm(self, port, cancel=None):
+        cancel = cancel or self._cancel
+        ok = False
+        for attempt in range(2):
+            if cancel.is_set() or port != self.port:
+                return
+            try:
+                reply = _local(port, "/api/chat", {
+                    "model": MODEL, "messages": [{"role": "user", "content": "请只回复可用"}],
+                    "think": False, "stream": False, "options": {"num_predict": 8, "temperature": 0}})
+                value = reply["message"]["content"]
+                ok = isinstance(value, str) and bool(value.strip())
+                break
+            except (ConnectionError, http.client.IncompleteRead):
+                if not attempt:
+                    cancel.wait(.25)
+            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+                break
+        if port == self.port and cancel is self._cancel and not cancel.is_set():
             self.elapsed = time.monotonic() - self.started
             if not ok:
                 self.reason = "模型加载失败，请关闭占用内存的程序后重试。"

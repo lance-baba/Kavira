@@ -313,6 +313,103 @@ def _missing_fact(query: str, passages: list[str]) -> bool:
     return any(not any(value.search(s) for s in sentences) for value in checks)
 
 
+def _scope_expense(query, parents):
+    """Exclude a different expense type only with a directly matching policy."""
+    if len(parents) < 2:
+        return parents
+    bodies = [p["content"] for p in parents]
+    rules = {search_mod.scoped_paraphrase(query, body) for body in bodies}
+    targets = {rule.split()[0] for rule in rules if rule.endswith(" 费用 报销")}
+    if len(targets) != 1:
+        return parents
+    target = targets.pop()
+    other = [word for group, words in search_mod._EXPENSE.items() if group != target for word in words]
+    terms = search_mod._EXPENSE[target]
+    return [p for p in parents if any(w in p["content"] for w in terms)
+            or not any(w in p["content"] for w in other)]
+
+
+_MARKER = re.compile(r"\[\^?[0-9]+(?:[ \t]*[,，][ \t]*[0-9]+)*\]")
+_REPEAT = re.compile(r"每(?:个|逢)?(?:周|星期|礼拜)|每逢|定期|逐周|每隔|每[一二三四五六七八九十\d]+周")
+_DAY = re.compile(r"(?:周|星期|礼拜)[一二三四五六日天]")
+
+
+def _verbatim_cite(text, bodies):
+    """Repair only a complete, unique, untruncated sentence, never a substring."""
+    quote = text.strip().rstrip("。")
+    if len(quote) < 5 or re.search(r"[\[\]。！？\n…]", quote):
+        return ""
+    matches = [i for i, body in enumerate(bodies, 1)
+               if re.search(r"(?:^|[。！？\n])\s*" + re.escape(quote) + r"。", body)]
+    return f"[{matches[0]}]" if len(matches) == 1 else ""
+
+
+def _local_answer(frames, bodies, retry, query=""):
+    """Stream normal text immediately. Hold leading citations until there is prose."""
+    source = "\n".join(bodies)
+    days = set(_DAY.findall(source))
+    single = (len(days) == 1 and len(bodies) == 1 and not _REPEAT.search(source)
+              and not _REPEAT.search(query) and not re.search(r"频率|周期|例行|重复", query))
+    weekday = next(iter(days)) if single else ""
+    for attempt in range(2):
+        pending = ""
+        sent = []
+        for frame in frames:
+            kind = frame["type"]
+            if kind == "delta":
+                pending += frame["content"]
+                if not sent:
+                    # A marker may arrive one character per SSE frame.
+                    words = _MARKER.sub("", pending)
+                    if not re.search(r"[^\s\[\]\^0-9,，。*]", words) and (
+                            "[" in pending or not pending.strip(" \n\t*。")):
+                        continue
+                if single:
+                    # Only remove a newly invented weekly qualifier for a literal
+                    # weekday in a one-off source. Keep the few ambiguous bytes.
+                    token = "每" + weekday
+                    if token in pending:
+                        # Keep negated, speculative and quoted statements intact.
+                        prefix = "".join(sent) + pending.partition(token)[0]
+                        clause = re.split(r"[。！？\n]", prefix)[-1]
+                        if not re.search(r'不|非|未|无|否|没|可能|也许|假如|如果|是否|无法|[“「"]', clause):
+                            pending = pending.replace(token, weekday, 1)
+                    keep = next((n for n in range(len(token)-1, 0, -1)
+                                 if pending.endswith(token[:n])), 0)
+                    if keep:
+                        pending, tail = pending[:-keep], pending[-keep:]
+                    else:
+                        tail = ""
+                else:
+                    tail = ""
+                if pending:
+                    sent.append(pending)
+                    yield {"type": "delta", "content": pending}
+                pending = tail
+            elif kind == "ollama_done":
+                if not sent and _MARKER.search(pending) and not _MARKER.sub("", pending).strip(" \n\t*。"):
+                    break
+                if pending:
+                    sent.append(pending)
+                    yield {"type": "delta", "content": pending}
+                cite = _verbatim_cite("".join(sent), bodies)
+                if cite:
+                    yield {"type": "delta", "content": cite}
+                yield frame
+                return
+            else:
+                yield frame
+                if kind == "error":
+                    return
+        else:
+            if pending and sent:
+                yield {"type": "delta", "content": pending}
+            return
+        if not attempt:
+            frames = retry()
+    yield {"type": "error", "code": "no_prose", "message": "本地模型只返回了引用编号，未生成有效正文。请核对原文。"}
+
+
 def _citation_notices(parts: list[str], refs: list[dict]) -> Iterator[dict]:
     """流结束后检查整段文本，避免跨帧角标被当成缺失。保留原始回答。"""
     if not refs or not parts:
@@ -857,8 +954,8 @@ class Gateway:
         if schedule and re.search(r"周几|星期几|礼拜几", query):
             parts.append("只回答所问的星期几和对应的出处。区分原安排和现安排，不补充年月日。")
         if object_query:
-            parts.append("这是按编号查物品名称的摘录任务。原文若有唯一对应关系，只输出物品名称"
-                         "（保留原文修饰词）和引用角标，不复述编号，不追加解释。否则说明资料不足。")
+            parts.append("只输出物品名称及其出处。用完整句子作答，保留原文修饰词，句末标注引用。"
+                         "无法唯一对应时说明资料不足。")
         if re.search(r"(?<!每)(?:周|星期)[一二三四五六日天]", visible) and not re.search(
                 r"每[个逢]?(?:周|星期)|每逢|定期|逐周", visible):
             parts.append("时间按原文逐字引用。没有写重复频率，不能增加“每”字或推断为例行安排。")
@@ -915,6 +1012,8 @@ class Gateway:
         parents = [p for p in visible if not (current and search_mod.superseded(p["content"]))]
         expired_only = bool(visible and not parents)
         parents = _fact_sources(query, parents)
+        if provider == "ollama" and self.using_builtin:
+            parents = _scope_expense(query, parents)
         result = replace(result, parents=parents)
         if provider in ("api", "ollama"):
             passages = list(self._passages(query, result))
@@ -1065,8 +1164,17 @@ class Gateway:
             got_content = False
             got_done = False
             stream_error = ""
+            invalid_answer = False
             target = (self.ollama_host, self.ollama_model)
-            for frame in self._stream_ollama(query, history, result):
+            stream = self._stream_ollama(query, history, result)
+            if self.using_builtin and refs and len(refs) == len(evidence):
+                def retry():
+                    if any(p.get("doc_id") in collections.trash_ids() for p in parents):
+                        yield {"type": "error", "message": t("资料已变动，请重试。")}
+                        return
+                    yield from self._stream_ollama(query, history, result, retry=True)
+                stream = _local_answer(stream, evidence, retry, query)
+            for frame in stream:
                 ft = frame.get("type")
                 if ft == "delta":
                     stream_started = True
@@ -1080,13 +1188,15 @@ class Gateway:
                     got_done = True
                 elif ft == "error":
                     stream_started = True
+                    invalid_answer = frame.get("code") == "no_prose"
                     stream_error = frame.get("message", "") or "本地 Ollama 流式中止"
                     self.state.last_error = stream_error
                     break
                 else:
                     yield frame
 
-            self._record_generation(target, got_content and not stream_error)
+            if not invalid_answer:
+                self._record_generation(target, got_content and not stream_error)
             # A. 有正文且无异常（含正常 EOF / 收到 done）→ 成功结束，绝不降级
             if got_content and not stream_error:
                 yield from _citation_notices(generated, refs)
@@ -1144,13 +1254,16 @@ class Gateway:
         yield {"type": "done"}
 
     # ------------------------------------------------------------------
-    def _stream_ollama(self, query: str, history, result) -> Iterator[dict]:
+    def _stream_ollama(self, query: str, history, result, *, retry=False) -> Iterator[dict]:
         prompt = LOCAL_SYSTEM_PROMPT if self.using_builtin else SYSTEM_PROMPT
         messages = [{"role": "system", "content": prompt}]
         for turn in (history or [])[-6:]:
             role = turn.get("role") if turn.get("role") in ("user", "assistant") else "user"
             messages.append({"role": role, "content": str(turn.get("content", ""))[:2000]})
-        messages.append({"role": "user", "content": self.build_prompt(query, result, None)})
+        content = self.build_prompt(query, result, None)
+        if retry:
+            content += "\n上一轮只返回了编号。本次请先摘录直接回答问题的完整原句，再写来源编号。"
+        messages.append({"role": "user", "content": content})
 
         payload = {
             "model": self.ollama_model,
