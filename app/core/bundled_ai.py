@@ -22,6 +22,14 @@ VERSION = "0.30.6"
 MANIFEST = "models/manifests/registry.ollama.ai/library/qwen2.5/7b-instruct"
 
 
+# Only the Standard builder creates this marker in its staged app.
+STANDARD = Path(__file__).with_name("standard.json").is_file()
+if STANDARD:
+    MODEL = "lfm3:q5"
+    VERSION = "0.40.25"
+    MANIFEST = "models/manifests-v2/ollama.com/library/lfm3/q5"
+
+
 def want_builtin():
     mode = config.get_str("AI", "provider", "auto").strip().lower()
     if mode == "builtin":
@@ -45,7 +53,7 @@ def environment(root, profile, port):
     env.update({k: str(profile) for k in ("TEMP", "TMP", "HOME", "USERPROFILE")})
     env.update(PATH=os.pathsep.join([str(root / "runner"), str(root / "runner/lib/ollama"),
                                     os.path.join(env.get("SYSTEMROOT", "C:\\Windows"), "System32")]),
-               OLLAMA_HOST=f"127.0.0.1:{port}", OLLAMA_MODELS=os.path.join("..", "models"),
+               OLLAMA_HOST=f"127.0.0.1:{port}", OLLAMA_MODELS=(str(root.resolve() / "models") if STANDARD else os.path.join("..", "models")),
                OLLAMA_NO_CLOUD="1", OLLAMA_NOPRUNE="1", OLLAMA_NUM_PARALLEL="1",
                OLLAMA_KEEP_ALIVE="15m", CUDA_VISIBLE_DEVICES="-1", OLLAMA_VULKAN="0",
                OLLAMA_CONTEXT_LENGTH="4096", OLLAMA_MAX_LOADED_MODELS="1")

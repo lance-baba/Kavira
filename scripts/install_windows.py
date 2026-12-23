@@ -477,9 +477,10 @@ def _copy_to_staging(payload: Path, staging: Path) -> None:
         specs = json.loads((staging / "app/core/offline_payload.json").read_text("utf8"))
         needed = sum(v["size"] for v in specs.values())
         if shutil.disk_usage(staging).free < needed + 16 * 1024 * 1024:
-            raise OSError("剩余空间不足，请至少为模型再腾出 5 GB。")
+            raise OSError(f"剩余空间不足，请为模型预留至少 {needed/1e9 + .1:.1f} GB。")
         dest = staging / "resources/local-ai"
-        print("[install] 正在复制内置 Qwen 和运行时（约 4.8 GB）…", flush=True)
+        model = "LFM3" if (staging / "app/core/standard.json").is_file() else "Qwen"
+        print(f"[install] 正在复制内置 {model} 和运行时（约 {needed/1e9:.1f} GB）…", flush=True)
         shutil.copytree(local_ai, dest)
         print("[install] 正在检查写入的模型文件…", flush=True)
         integrity = _load_integrity()
@@ -892,7 +893,7 @@ def install(release_root: Path, app_target: Path, library_target: Path,
     release_root = Path(release_root)
     # 0) 介质完整性 —— 必须在任何写操作之前（否则可能出现「坏文件 + 半覆盖 App」）
     if (release_root / "payload/local-ai").is_dir():
-        print("[install] 正在校验完整离线包及模型，请稍候…", flush=True)
+        print("[install] 正在校验安装包及模型，请稍候…", flush=True)
     check = verify_release(release_root)
     if not check.ok:
         fail_media(check.failures)

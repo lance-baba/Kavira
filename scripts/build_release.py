@@ -353,11 +353,25 @@ def _build_info(root: Path, platform: str, rt_ok: bool,
     return info
 
 
-def stage_local_ai(dist_root: Path, source: Path) -> dict:
+def _standard_ui(source: str) -> str:
+    changes = {
+        "const STANDARD_EDITION = false;": "const STANDARD_EDITION = true;",
+        "内置 Qwen": "内置 LFM3",
+        "已随包安装 Qwen2.5 7B": "已随包安装 LFM3 1.7B Q5",
+    }
+    for before, after in changes.items():
+        if before not in source:
+            raise ValueError(f"无法设置标准版界面 {before}")
+        source = source.replace(before, after)
+    return source
+
+
+def stage_local_ai(dist_root: Path, source: Path, *, standard=False) -> dict:
     """Only the frozen CPU distribution. Never enumerate a user's model store for redistribution."""
     if not source.is_dir() or source.is_symlink():
         raise ValueError("需要独立的离线模型资源目录")
-    specs = json.loads((REPO / "app/core/offline_payload.json").read_text("utf8"))
+    payload_spec = REPO / ("vendor/standard_payload.json" if standard else "app/core/offline_payload.json")
+    specs = json.loads(payload_spec.read_text("utf8"))
     target = dist_root / "payload/local-ai"
     target.mkdir(parents=True, exist_ok=False)
     for rel, spec in specs.items():
@@ -370,17 +384,27 @@ def stage_local_ai(dist_root: Path, source: Path) -> dict:
         shutil.copyfile(path, dest)
         if _sha256_file(dest) != spec["sha256"]:
             raise ValueError(f"离线组件校验失败 {rel}")
-    notice = REPO / "vendor/licenses/local-ai-THIRD-PARTY.txt"
+    notice = REPO / "vendor/licenses" / (
+        "standard-THIRD-PARTY.txt" if standard else "local-ai-THIRD-PARTY.txt")
     if not notice.is_file() or notice.stat().st_size < 100000:
         raise ValueError("缺少离线组件许可声明")
     shutil.copyfile(notice, target / "THIRD-PARTY.txt")
     shutil.copyfile(notice, dist_root / "LICENSES" / notice.name)
-    return dict(model="qwen2.5:7b-instruct", quantization="Q4_K_M", ollama="0.30.6",
+    if standard:
+        app = dist_root / "payload/app"
+        shutil.copyfile(payload_spec, app / "core/offline_payload.json")
+        (app / "core/standard.json").write_text('{"edition":"standard"}\n', encoding="utf8")
+        ui = app / "web/app.js"
+        labels = _standard_ui(ui.read_text("utf8"))
+        ui.write_text(labels, encoding="utf8")
+    return dict(model="lfm3:q5" if standard else "qwen2.5:7b-instruct",
+                quantization="Q5_K_M" if standard else "Q4_K_M",
+                ollama="0.40.25" if standard else "0.30.6",
                 device="cpu", files=len(specs), bytes=sum(x["size"] for x in specs.values()),
                 notices_sha256=_sha256_file(notice))
 
 
-def _offline_guide(root: Path) -> None:
+def _offline_guide(root: Path, *, standard=False) -> None:
     intro = """Kavira 完整离线版 · Windows x64
 
 1. 请先完整解压，再打开 installer 文件夹，双击 install.bat。
@@ -397,6 +421,19 @@ def _offline_guide(root: Path) -> None:
    随包许可见 LICENSES/local-ai-THIRD-PARTY.txt，安装后见 resources/local-ai/THIRD-PARTY.txt。
 
 """
+    if standard:
+        intro = """Kavira 标准版 · Windows x64 · 内部候选
+1. 完整解压 ZIP 后，打开 installer 文件夹，双击 install.bat。
+   建议使用 SSD，同盘保留压缩包、解压文件和安装目录时请预留至少 6 GB。
+   请使用独立程序目录和测试资料库。升级前先备份原资料与配置，退出旧程序。
+2. 启动桌面快捷方式，激活后无需再装模型。可先保存笔记再到问答页等待“内置 LFM3 已就绪”。
+   试着保存“合唱团在礼堂集合。”并提问“合唱团在哪儿集合？”，点击 [1] 核对原文。
+3. 本版适合查找具体事实。模型可能出错，请核对编号、期限和来源。
+   加载失败时可重试，或使用纯离线模式继续保存和检索。
+4. 已有设置会保留。若要离线问答，请确认选择“仅用内置 LFM3（离线）”与本地 E5。
+   商业使用受 LFM Open License v1.0 限制，详见 LICENSES/standard-THIRD-PARTY.txt。
+
+"""
     path = root / "START_HERE.txt"
     original = path.read_text("utf-8-sig")
     before = original[:original.index("激活并配置模型后")]
@@ -404,7 +441,7 @@ def _offline_guide(root: Path) -> None:
     path.write_text(intro + before + after, encoding="utf-8-sig")
     manual = root / "User-Manual-ZH.txt"
     body = manual.read_text("utf-8-sig")
-    body = body.replace("程序本体约 250 MB", "完整离线版约 5 GB")
+    body = body.replace("程序本体约 250 MB", "标准版约 1.8 GB" if standard else "完整离线版约 5 GB")
     body = body.replace("要用 AI 对话，需要本机已安装 Ollama，或准备一个云端 AI 接口",
                         "本版已包含本地模型和运行时。下文手动配置仅适用于外部模型。")
     body = body.replace("激活并配置模型后", "激活并等待内置模型就绪后")
@@ -413,7 +450,7 @@ def _offline_guide(root: Path) -> None:
 
 
 def build(platform: str, output: Path, strict: bool = False,
-          lang: str = "both", *, make_zip: bool = False, local_ai: Path | None = None) -> Path:
+          lang: str = "both", *, make_zip: bool = False, local_ai: Path | None = None, standard: bool = False) -> Path:
     """构建发布包。
 
     ``lang == "both"``（默认）→ 先 zh 后 en 各建一次，返回**最后一个**（en）的发布根；
@@ -427,7 +464,9 @@ def build(platform: str, output: Path, strict: bool = False,
     # 双语构建须在写入第一个包前检查全部目标。历史介质与本次输出不能混装。
     if local_ai is not None and (lang != "zh" or platform != "win-x64"):
         raise ValueError("完整离线版限 Windows x64 中文包")
-    suffix = "-offline" if local_ai is not None else ""
+    if standard and local_ai is None:
+        raise ValueError("标准版需要指定 --local-ai 私有资源目录")
+    suffix = "-standard" if standard else "-offline" if local_ai is not None else ""
     roots = [output / f"Kavira-v{APP_VERSION}-{platform}-{one}{suffix}" for one in langs]
     for root in roots:
         targets = [root, root.with_name(root.name + ".zip")] if make_zip else [root]
@@ -435,13 +474,13 @@ def build(platform: str, output: Path, strict: bool = False,
             if target.exists() or target.is_symlink():
                 _fail_build(f"OUTPUT_EXISTS：保留已有文件 {target}。请用 --output 指定新的输出目录。")
     for one, root in zip(langs, roots):
-        _build_one(root, platform, strict, one, local_ai=local_ai)
+        _build_one(root, platform, strict, one, local_ai=local_ai, standard=standard)
     if make_zip:
         _zip_packages(roots)
     return roots[-1]
 
 
-def _build_one(dist_root: Path, platform: str, strict: bool, lang: str, local_ai: Path | None = None) -> Path:
+def _build_one(dist_root: Path, platform: str, strict: bool, lang: str, local_ai: Path | None = None, standard: bool = False) -> Path:
     dist_root.mkdir(parents=True, exist_ok=False)
     rt_ok = _stage_payload(dist_root)
     if not rt_ok:
@@ -483,8 +522,8 @@ def _build_one(dist_root: Path, platform: str, strict: bool, lang: str, local_ai
         # 仓库未声明嵌入能力：不打印「未随包」告警（那是契约缺失导致的误报）
         info = _build_info(dist_root, platform, rt_ok, None, lang=lang)
     if local_ai is not None:
-        info["local_ai"] = stage_local_ai(dist_root, local_ai)
-        _offline_guide(dist_root)
+        info["local_ai"] = stage_local_ai(dist_root, local_ai, standard=standard)
+        _offline_guide(dist_root, standard=standard)
     ri.write_build_info(dist_root, info)
 
     # 3) RELEASE_MANIFEST → 4) SHA256SUMS（同一套枚举，单一出口）
@@ -697,12 +736,13 @@ def main() -> int:
                          "开发模式缺 runtime 仍可构建")
     ap.add_argument("--lang", choices=["zh", "en", "both"], default="both",
                     help="发布包语言：zh / en 各出一个发布根，both（默认）两个都出")
+    ap.add_argument("--standard", action="store_true", help="与 --local-ai 配合，构建标准版")
     ap.add_argument("--local-ai", type=Path, help="独立 CPU 资源目录；指定后构建完整离线版")
     ap.add_argument("--zip", action="store_true", dest="do_zip",
                     help="构建完成后把每个发布根压成同名 .zip（放在输出目录同级）")
     args = ap.parse_args()
     build(args.platform, Path(args.output).resolve(),
-          strict=args.strict, lang=args.lang, make_zip=args.do_zip, local_ai=args.local_ai)
+          strict=args.strict, lang=args.lang, make_zip=args.do_zip, local_ai=args.local_ai, standard=args.standard)
     return 0
 
 

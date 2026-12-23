@@ -1,5 +1,6 @@
 
 "use strict";
+const STANDARD_EDITION = false;
 /* =========================================================================
  *  Kavira 控制台（零框架 · 零 CDN）
  * ========================================================================= */
@@ -761,7 +762,7 @@ function mdToHtml(src, refs) {
     if (!ref || !ref.path) return m;  // 不存在的编号保留为原文，不绑定空链接
     // P0-4：语义-only 引用在角标 tooltip 里额外给一句人话解释（原文未出现你的原话）。
     const isSem = (ref.match_mode === "semantic-only");
-    let tip = ((ref.display_source || ref.title) + "\n" + ref.path + "\n\n" + (ref.snippet || "")).slice(0, 320);
+    let tip = ((ref.display_source || ref.title) + (STANDARD_EDITION ? "" : "\n" + ref.path) + "\n\n" + (ref.snippet || "")).slice(0, 320);
     if (isSem) tip += t("\n\n⚠ 这条引用来自语义相似匹配，原文未出现你的原话");
     // 引用身份全部内联：点击时由 span 自身数据集驱动，不依赖任何全局状态
     const attr = (k, v) => " data-" + k + '="' + attrEsc(v) + '"';
@@ -1154,7 +1155,7 @@ function refsHtml(refs) {
     const semNote = allSem ? t("\n\n⚠ 这条引用来自语义相似匹配，原文未出现你的原话") : "";
     return '<span class="ref"' + attr("path", r.path || "") +
       attr("match-mode", allSem ? "semantic-only" : "lexical") +
-      ' title="' + esc((r.path || "") + "\n" + (r.snippet || t("点击跳转到该笔记")) + semNote) + '">' +
+      ' title="' + esc((STANDARD_EDITION ? (r.display_source || r.title) : (r.path || "")) + "\n" + (r.snippet || t("点击跳转到该笔记")) + semNote) + '">' +
       // UX-1：来源显示名优先（导入文件→源文件名；剪藏/笔记→标题）
       esc(r.display_source || r.title) + badge + cnt + "</span>";
   }).join("") + "</div>";
