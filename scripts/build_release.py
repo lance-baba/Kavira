@@ -393,8 +393,8 @@ def stage_local_ai(dist_root: Path, source: Path) -> dict:
 def _offline_guide(root: Path) -> None:
     intro = """Kavira 完整离线版 · Windows x64
 
-1. 请先完整解压，再打开 installer 文件夹，双击 install.bat。
-   建议使用 SSD 和至少 16 GB 内存。压缩包、解压目录及安装目录同盘时请预留 16 GB。
+1. 完整解压后双击根目录的「安装 Kavira.bat」。核对推荐位置或点“浏览”，再点“开始安装”。
+   建议使用 SSD 和至少 16 GB 内存。压缩包、解压目录及安装目录同盘时请预留 18 GB。
    单个模型文件超过 4 GB，请使用 NTFS 或 exFAT。不要直接在压缩包内启动。
 2. 按提示完成安装，双击桌面快捷方式。激活后无需另装 Ollama 或下载模型。
 3. 在笔记页保存一段文字，等问答页显示“内置 Qwen 已就绪”，再提出问题。
@@ -410,11 +410,13 @@ def _offline_guide(root: Path) -> None:
     path = root / "START_HERE.txt"
     original = path.read_text("utf-8-sig")
     before = original[:original.index("激活并配置模型后")]
+    before = before.replace("Kavira 轻量版", "Kavira 完整离线版")
+    before = before[:before.index("轻量版内置 E5")] + before[before.index("卸载前请先安全退出"):]
     after = original[original.index("资料存在哪、会不会丢"):]
     path.write_text(intro + before + after, encoding="utf-8-sig")
     manual = root / "User-Manual-ZH.txt"
     body = manual.read_text("utf-8-sig")
-    body = body.replace("程序本体约 250 MB", "完整离线版约 5 GB")
+    body = body.replace("程序本体约 360 MB", "完整离线版约 5 GB")
     body = body.replace("要用 AI 对话，需要本机已安装 Ollama，或准备一个云端 AI 接口",
                         "本版已包含本地模型和运行时。下文手动配置仅适用于外部模型。")
     body = body.replace("激活并配置模型后", "激活并等待内置模型就绪后")
