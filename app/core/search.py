@@ -1770,6 +1770,7 @@ def hybrid_search(
     # 比较时间变化时，切词可能将实体末字与时间词首字拼成偶然命中。
     # 只去掉跨越边界且没有独立出现的短词；保留别处出现的同形词和单独的检索词。
     segments = re.split(r"(?=前后|之前|之后|以前|以后)", query)
+    recall_terms = target_res
     if len(segments) > 1 and any(len(term) >= 3 and term in segments[0] for term in target_res):
         target_res = [term for term in target_res if len(term) != 2 or term not in query
                       or any(term in segment for segment in segments)]
@@ -1786,7 +1787,7 @@ def hybrid_search(
         })
 
     if search_terms:
-        lex_ids, tier_of, route = _tiered_recall(db, scope_res, target_res, candidates)
+        lex_ids, tier_of, route = _tiered_recall(db, scope_res, recall_terms, candidates)
     else:
         # 实词一个都不在语料里：**不早退** —— 向量照跑，但 Grounding 会全部拒绝
         lex_ids, tier_of, route = [], {}, "like"
@@ -1846,6 +1847,14 @@ def hybrid_search(
         if codes and codes.isdisjoint(identifiers(ci.get("content", "") + " " + titles.get(did, ""))):
             continue  # 不进入语义兜底、归因或模型上下文
         is_lex = cid in lex_set
+        # 先保留原分层召回。提前删词会让新通知独占 AND 命中，抹掉比较所需的旧通知。
+        if is_lex and target_res != recall_terms and not codes:
+            haystack = " ".join((ci.get("rtext") or "", ci.get("content") or "",
+                                 doc_cache.get(did, ""))).lower()
+            if not any(term.lower() in haystack for term in search_terms):
+                rejected.append({"chunk_id": cid, "tier": tier_of.get(cid, "vec"),
+                                 "reason": "temporal-boundary-only", "similarity": sim})
+                continue
         ok, reason = _is_grounded(ci, target_res, scope_res, sim, doc_cache.get(did, ""),
                                   is_lex=is_lex)
         entry["_sim"] = sim

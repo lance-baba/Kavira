@@ -465,7 +465,8 @@ class AppContext:
         }
 
     def status(self, probe: bool = False) -> dict:
-        if self.db is None:
+        # boot 早期即发布 db，授权快照要到初始化末尾才可用。轮询不得抢先放行。
+        if self.db is None or self._boot_lock.locked() or self.boot_error:
             # 未初始化完成：把**失败原因**一并给出。前端据此显示错误横幅，
             # 而不是无限停在「初始化中…」（服务在跑、库没打开时最容易被误判为卡死）。
             out: dict = {"ready": False}

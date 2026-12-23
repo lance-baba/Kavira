@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from tests import test_env
 test_env.activate_test_library()
-from app.core import config, llm, ollama_runtime
+from app.core import config, context, llm, ollama_runtime
 from scripts import build_release
 
 
@@ -21,6 +21,14 @@ class DeliveryTests(unittest.TestCase):
         self.gw = llm.Gateway()
         self.enterContext(patch.object(self.gw, "ollama_status"))
         self.gw.state.ollama_checked_at = 1
+
+    def test_open_database_is_not_ready_while_boot_checks_license(self):
+        ctx = context.AppContext()
+        ctx.db = object()  # DB is published before startup has verified activation.
+        with ctx._boot_lock:
+            self.assertFalse(ctx.status()["ready"])
+        ctx.boot_error = "startup interrupted"
+        self.assertEqual(ctx.status(), {"ready": False, "boot_error": "startup interrupted"})
 
     def test_distinguish_unreachable_from_undetected(self):
         for exe, expected in [(None, False), (Path("installed"), True)]:

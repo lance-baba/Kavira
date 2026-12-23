@@ -55,6 +55,9 @@ class TopicTests(unittest.TestCase):
         result = self.gw.retrieve(q)
         self.assertEqual({p["path"] for p in result.parents}, {"notes/old.md", "notes/new.md"})
         self.assertNotIn("续借", self.gw.build_prompt(q, result, []))
+        # 新文多命中一个三字词时，也不能用它替掉旧文。
+        q = "星海讲座改期前后分别是星期几？"
+        self.assertEqual({p["path"] for p in self.gw.retrieve(q).parents}, {"notes/old.md", "notes/new.md"})
         self.assertTrue(self.gw.retrieve("到期前如何续借？").references)
 
     def test_durations_are_not_the_subject(self):
