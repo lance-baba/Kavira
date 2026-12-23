@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Iterator
 
-from . import bundled_ai, config, net_util, search as search_mod
+from . import bundled_ai, config, net_util, search as search_mod, synthesis
 from .db import Database
 from .i18n import DeferredMsg, render, t
 from .log_util import get_logger
@@ -417,6 +417,11 @@ def _citation_notices(parts: list[str], refs: list[dict]) -> Iterator[dict]:
     groups = re.findall(r"\[\^?([0-9]+(?:[ \t]*[,，][ \t]*[0-9]+)*)\]", "".join(parts))
     numbers = {n for group in groups for n in re.findall(r"[0-9]+", group)}
     valid = {str(r["id"]) for r in refs}
+    for lo, hi in re.findall(r"\[([0-9]{1,3})\s*[-–—]\s*([0-9]{1,3})\]", "".join(parts)):
+        if 1 <= int(lo) < int(hi) and int(hi) - int(lo) < len(refs):
+            numbers.update(str(n) for n in range(int(lo), int(hi) + 1))
+        else:
+            numbers.add("invalid")
     if not numbers or not numbers.issubset(valid):
         yield {"type": "notice", "code": "citation_warning",
                "message": t("回答缺少引用或包含无效编号，请打开相关资料核对原文。")}
@@ -890,6 +895,20 @@ class Gateway:
                 per_limit = min(per_limit, max(120, total_budget // len(result.parents) - 55))
         from . import collections
         hidden = collections.trash_ids()
+        if result.mode == "synthesis":
+            for index, p in enumerate(result.parents, 1):
+                if p.get("doc_id") in hidden:
+                    continue
+                raw = (p.get("content") or "").strip()
+                if not raw:
+                    continue
+                # Keep headings on their own line and never inject an internal path.
+                title, sep, rest = raw.partition("\n")
+                head = title[:90] + "\n" if title.startswith("#") and rest.strip() else ""
+                text = rest if head else raw
+                body = text if len(text) <= 700 else _query_window(text, query, 700)
+                yield p, f"[{index}] ", head + body
+            return
         used = 0
         for index, p in enumerate(result.parents, 1):
             if p.get("doc_id") in hidden or not (p.get("content") or "").strip():
@@ -1045,6 +1064,11 @@ class Gateway:
             parents = parents[:3]
         if provider == "ollama" and self.using_builtin:
             parents = _scope_expense(query, parents)
+        # Distinguish broad synthesis from an exact entity/value lookup.
+        # Existing retrieval and relation gates still decide which evidence is admissible.
+        if self.using_builtin and provider == "ollama" and result.mode == "summary":
+            wide = synthesis.wants_summary(query, [p["content"] for p in parents])
+            result = replace(result, mode="synthesis" if wide else "quick")
         result = replace(result, parents=parents)
         if provider in ("api", "ollama"):
             passages = list(self._passages(query, result))
@@ -1205,7 +1229,21 @@ class Gateway:
             invalid_answer = False
             target = (self.ollama_host, self.ollama_model)
             stream = self._stream_ollama(query, history, result)
-            if self.using_builtin and refs and len(refs) == len(evidence):
+            if self.using_builtin and result.mode == "synthesis":
+                if not refs or len(refs) != len(evidence):
+                    yield {"type":"error", "message":"资料已变动，请重试。"}
+                    yield {"type":"done"}
+                    return
+
+                def changed():
+                    hidden_now = collections.trash_ids()
+                    return any(p.get("doc_id") in hidden_now for p in parents)
+
+                def run_batch(batch):
+                    return self._stream_ollama(query, history, result, batch=batch)
+
+                stream = synthesis.generate(evidence, run_batch, changed)
+            elif self.using_builtin and refs and len(refs) == len(evidence):
                 def retry():
                     if any(p.get("doc_id") in collections.trash_ids() for p in parents):
                         yield {"type": "error", "message": t("资料已变动，请重试。")}
@@ -1292,15 +1330,19 @@ class Gateway:
         yield {"type": "done"}
 
     # ------------------------------------------------------------------
-    def _stream_ollama(self, query: str, history, result, *, retry=False) -> Iterator[dict]:
+    def _stream_ollama(self, query: str, history, result, *, retry=False, batch=None) -> Iterator[dict]:
         prompt = LOCAL_SYSTEM_PROMPT if self.using_builtin else SYSTEM_PROMPT
-        messages = [{"role": "system", "content": prompt}]
-        for turn in (history or [])[-6:]:
-            role = turn.get("role") if turn.get("role") in ("user", "assistant") else "user"
-            messages.append({"role": role, "content": str(turn.get("content", ""))[:2000]})
-        content = self.build_prompt(query, result, None)
-        if retry:
-            content += "\n上一轮只返回了编号。本次请先摘录直接回答问题的完整原句，再写来源编号。"
+        if batch is not None:
+            messages = [{"role": "system", "content": synthesis.SYSTEM}]
+            content = synthesis.prompt(query, batch)
+        else:
+            messages = [{"role": "system", "content": prompt}]
+            for turn in (history or [])[-6:]:
+                role = turn.get("role") if turn.get("role") in ("user", "assistant") else "user"
+                messages.append({"role": role, "content": str(turn.get("content", ""))[:2000]})
+            content = self.build_prompt(query, result, None)
+            if retry:
+                content += "\n上一轮只返回了编号。本次请先摘录直接回答问题的完整原句，再写来源编号。"
         messages.append({"role": "user", "content": content})
 
         payload = {
@@ -1317,6 +1359,8 @@ class Gateway:
         if self.using_builtin:
             payload["options"].update(seed=42, top_k=20, top_p=.95,
                                       presence_penalty=0.0, repeat_penalty=1.0)
+        if batch is not None:
+            payload["options"].update(num_predict=1024, temperature=0.1)
         url = net_util.join_url(self.ollama_host, "/api/chat")
         try:
             for line in net_util.http_post_stream(

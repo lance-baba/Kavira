@@ -751,6 +751,13 @@ function mdToHtml(src, refs) {
   const refsArr = (refs || []).filter(Boolean);
   const byId = {};
   refsArr.forEach(r => { byId[String(r.id)] = r; });
+  // Expand a model's range only if every number is a source in this answer.
+  text = text.replace(/\[(\d{1,3})\s*[-–—]\s*(\d{1,3})\]/g, (raw, lo, hi) => {
+    const start = Number(lo), end = Number(hi);
+    if (start < 1 || end <= start || end - start >= refsArr.length) return raw;
+    const ids = Array.from({length:end-start+1}, (_, i) => start+i);
+    return ids.every(id => byId[id]?.path) ? ids.map(id => "[" + id + "]").join("") : raw;
+  });
   // 合写引用仅在每个编号都有本轮出处时拆分，避免把无效组合伪装成有效来源。
   text = text.replace(/\[\^?(\d+(?:[ \t]*[,，][ \t]*\d+)+)\]/g, (m, group) => {
     const ids = group.match(/\d+/g);
@@ -1235,6 +1242,11 @@ function handleFrame(f, bub) {
     // 「提供方 / 检索路由」这类内部术语不再展示 —— 用户只在意"是不是智能回答"，
     // 专业字段留给设置页「运行状态」自己去查。
     bub.innerHTML = mdToHtml(safe, bub._refs) + '<span class="pending-dot"></span>';
+  } else if (f.type === "summary_progress") {
+    const status = document.createElement("div");
+    status.className = "hint";
+    status.textContent = "正在整理资料 · 第 " + f.current + " / " + f.total + " 组";
+    bub.appendChild(status);
   } else if (f.type === "notice") {
     if (f.code === "citation_warning" && bub) bub._citationWarning = f.message;
     else toast("⚠ " + f.message, 3600);
