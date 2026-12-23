@@ -922,7 +922,8 @@ def verify_cmd(release_root: Path, *, as_json: bool = False, deep: bool = True) 
         return 0 if check.ok else MEDIA_CORRUPTED_RC
 
     if check.ok:
-        print(f"OK — 发布介质完整（{check.file_count} 个文件，SHA256 全部匹配）")
+        level = "SHA256 全部匹配" if deep else "仅核对文件存在和大小，未校验 SHA256"
+        print(f"OK — 发布介质清单校验通过（{check.file_count} 个文件，{level}）")
         info = check.build_info or {}
         if info:
             commit = str(info.get("git_commit") or "")

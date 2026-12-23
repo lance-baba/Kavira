@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Release Builder —— 把源码仓库组装成发布产物 dist/Kavira-vX.Y.Z-<platform>-<lang>/。
 
+每次使用新的 --output 目录。同名目录或目标 ZIP 存在时停止并保留原文件。
 一次构建产出**两个发布根**（`--lang both`，默认）：
 
     dist/Kavira-v1.3.0-win-x64-zh/     ← 中文包：安装器界面中文 + 中文文档
@@ -353,7 +354,7 @@ def _build_info(root: Path, platform: str, rt_ok: bool,
 
 
 def build(platform: str, output: Path, strict: bool = False,
-          lang: str = "both") -> Path:
+          lang: str = "both", *, make_zip: bool = False) -> Path:
     """构建发布包。
 
     ``lang == "both"``（默认）→ 先 zh 后 en 各建一次，返回**最后一个**（en）的发布根；
@@ -361,27 +362,29 @@ def build(platform: str, output: Path, strict: bool = False,
     两个包同源同版本，差异只在安装器界面语言与随包文档语言。
     """
     langs = ("zh", "en") if lang == "both" else (lang,)
-    dist_root: Path | None = None
-    for one in langs:
-        dist_root = _build_one(platform, output, strict=strict, lang=one)
-    assert dist_root is not None          # langs 恒非空
-    return dist_root
-
-
-def _build_one(platform: str, output: Path, strict: bool = False,
-               lang: str = "zh") -> Path:
     _ensure_repo_on_path()
-    from app.version import APP_VERSION            # 唯一版本源  # noqa: PLC0415
+    from app.version import APP_VERSION
 
-    name = f"Kavira-v{APP_VERSION}-{platform}-{lang}"
-    dist_root = output / name
-    if dist_root.exists():
-        shutil.rmtree(dist_root)
+    # 双语构建须在写入第一个包前检查全部目标。历史介质与本次输出不能混装。
+    roots = [output / f"Kavira-v{APP_VERSION}-{platform}-{one}" for one in langs]
+    for root in roots:
+        targets = [root, root.with_name(root.name + ".zip")] if make_zip else [root]
+        for target in targets:
+            if target.exists() or target.is_symlink():
+                _fail_build(f"OUTPUT_EXISTS：保留已有文件 {target}。请用 --output 指定新的输出目录。")
+    for one, root in zip(langs, roots):
+        _build_one(root, platform, strict, one)
+    if make_zip:
+        _zip_packages(roots)
+    return roots[-1]
 
+
+def _build_one(dist_root: Path, platform: str, strict: bool, lang: str) -> Path:
+    dist_root.mkdir(parents=True, exist_ok=False)
     rt_ok = _stage_payload(dist_root)
     if not rt_ok:
         if strict:
-            _fail_build(f"严格模式：未找到嵌入式 Python "
+            _fail_build(f"RUNTIME_MISSING：严格模式未找到嵌入式 Python "
                         f"{REPO / 'runtime' / 'python-3.11-embed'}。"
                         " 正式发布前请先 `python setup_runtime_windows.py`。")
         print(f"[build] 警告：未找到嵌入式 Python，跳过 python-runtime 拷贝。"
@@ -544,12 +547,8 @@ def _strict_gate(dist_root: Path, rt_ok: bool, info: dict, licenses: dict,
              EMB_TOKENIZER_MISSING, "payload/embedding/tokenizer.json 缺失")
         need(bool(info.get("embedding")),
              EMB_METADATA_INVALID, "BUILD_INFO.embedding 缺失（资源身份不可追溯）")
-        # 模型许可必须随 Release 保留：BAAI MIT 原文 + PROVENANCE（如实记录「转换产物」关系）
-        model_lic = dist_root / "LICENSES" / "models" / "bge-small-zh-v1.5"
-        need((model_lic / "LICENSE").is_file() and (model_lic / "PROVENANCE.json").is_file(),
-             EMB_LICENSE_MISSING,
-             "LICENSES/models/bge-small-zh-v1.5/ 缺 LICENSE 或 PROVENANCE.json"
-             "（base model MIT 声明必须随 Release 保留）")
+        need(_model_notice_matches(dist_root, info.get("embedding") or {}),
+             EMB_LICENSE_MISSING, "随包模型的许可原文或来源记录缺失，或与模型身份、版本、摘要不符")
 
     need(bool(manifest.get("files")), "MANIFEST_EMPTY", "RELEASE_MANIFEST 为空")
     need((dist_root / "SHA256SUMS").is_file(),
@@ -565,31 +564,54 @@ def _strict_gate(dist_root: Path, rt_ok: bool, info: dict, licenses: dict,
                     + " | ".join(f"{c}: {d}" for c, d in problems))
 
 
-def _zip_packages(output: Path) -> list[Path]:
-    """把 output 下每个发布根压成同名 ``.zip``（zip 内保留顶层目录名，解压即用）。
+def _model_notice_matches(root: Path, model: dict) -> bool:
+    """按本次打包的资源查来源，不能用其它模型的许可顶替。"""
+    base_id = model.get("base_model") or ""
+    name = base_id.rsplit("/", 1)[-1]
+    if not name or name in {".", ".."} or Path(name).name != name:
+        return False
+    folder = root / "LICENSES" / "models" / name
+    try:
+        record = json.loads((folder / "PROVENANCE.json").read_bytes())
+        conversion = record["conversion_artifact"]
+        license_hash = next(f["sha256"] for f in record["files"] if f["name"] == "LICENSE")
+        return (record["kind"] == "bundled_model"
+                and record["base_model"]["id"] == base_id
+                and conversion["repository"] == model["artifact_source"]
+                and conversion["revision"] == model["artifact_revision"]
+                and conversion["sha256"] == model["artifact_sha256"]
+                and license_hash == _sha256_file(folder / "LICENSE"))
+    except (OSError, KeyError, StopIteration, TypeError, ValueError):
+        return False
 
-    此前 zip 是手工压的：既容易漏压，也容易把目录名压错一层。并进构建后
-    ``--zip`` 一条命令即可出齐。只压**含 BUILD_INFO.json** 的目录，避免误压临时目录。
-    """
+
+def _zip_packages(roots: list[Path]) -> list[Path]:
+    """只压缩本次成功构建的发布根，独占创建，避免覆盖已售 ZIP。"""
     import os
     import time
     import zipfile
 
     made: list[Path] = []
-    for d in sorted(p for p in output.iterdir() if p.is_dir()):
+    for d in roots:
         if not (d / "BUILD_INFO.json").is_file():
-            continue
+            _fail_build(f"BUILD_INFO_INCOMPLETE：{d}")
         # 不能用 with_suffix：目录名里含版本号的点（如 Kavira-v1.4.0-win-x64-zh
         # 的 suffix 会被认成 ".0-win-x64-zh"），会把包名截成 Kavira-v1.4.zip
         out = d.parent / (d.name + ".zip")
         t0 = time.time()
         n = 0
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-            for base, _dirs, files in os.walk(d):
-                for f in files:
-                    p = os.path.join(base, f)
-                    z.write(p, os.path.relpath(p, output))
-                    n += 1
+        with out.open("xb") as stream:
+            try:
+                with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+                    for base, _dirs, files in os.walk(d):
+                        for f in files:
+                            p = Path(base) / f
+                            z.write(p, p.relative_to(d.parent))
+                            n += 1
+            except BaseException:
+                stream.close()
+                out.unlink(missing_ok=True)
+                raise
         print(f"ZIP OK -> {out}  {n} files  {out.stat().st_size / 1048576:.1f} MB"
               f"  ({time.time() - t0:.1f}s)")
         made.append(out)
@@ -599,7 +621,7 @@ def _zip_packages(output: Path) -> list[Path]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Kavira Release Builder")
     ap.add_argument("--platform", default="win-x64")
-    ap.add_argument("--output", default=str(REPO / "dist"), help="dist 根目录")
+    ap.add_argument("--output", default=str(REPO / "dist"), help="指定新的输出目录，已有同名交付物时停止")
     ap.add_argument("--strict", action="store_true",
                     help="严格模式（正式发布）：app/runtime/installer/BUILD_INFO/"
                          "LICENSES/MANIFEST/SHA256SUMS/自校验 全通过才退出 0；"
@@ -610,9 +632,7 @@ def main() -> int:
                     help="构建完成后把每个发布根压成同名 .zip（放在输出目录同级）")
     args = ap.parse_args()
     build(args.platform, Path(args.output).resolve(),
-          strict=args.strict, lang=args.lang)
-    if args.do_zip:
-        _zip_packages(Path(args.output).resolve())
+          strict=args.strict, lang=args.lang, make_zip=args.do_zip)
     return 0
 
 

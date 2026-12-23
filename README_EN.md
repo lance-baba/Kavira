@@ -73,15 +73,10 @@ Your browser opens `http://127.0.0.1:28765` automatically.
 - ⚠ There is no console window by default, so **closing the browser does not stop
   the service**; stop it with one of the two methods above before unplugging the drive.
 
-> **Release package size**: the core runtime bundles a self-contained Python
-> interpreter and all dependencies. The heaviest single item, `babel` (32MB),
-> comes from `courlan` upstream in the `trafilatura` dependency chain — it hard-references
-> `babel.Locale` at import time, and measured removal crashes immediately, so it cannot be trimmed.
-> Local semantic search (`onnxruntime` + `tokenizers`) is a **standard capability**,
-> shipped in the package; the embedding model `bge-small-zh-v1.5` INT8 is about **23.3MB**
-> (selection rationale in `docs/EMBEDDING_ARTIFACT_SELECTION.md`).
-> When any embedding capability is missing, the system degrades step by step through
-> `local_onnx → ollama → api → pure FTS5` without affecting startup.
+> **Local semantic search** uses multilingual-e5-small-int8 as specified in
+> [default.json](resources/embedding/default.json). The model file is about
+> 113 MiB. Check BUILD_INFO.json for the actual contents of each build.
+> Generative answers require a separately configured chat model.
 
 > **Running tests**: `runtime/python-3.11-embed/python.exe tests/test_suite.py`
 > The last line prints machine-readable `TOTAL=… PASS=… SKIP=… FAIL=…` (counts vary
@@ -270,7 +265,7 @@ embedding_dim = 512
 | :--- | :--- | :--- |
 | **Level 1 Basic knowledge base** | Start / import / view / FTS retrieval / return citations | **No AI dependency at all** |
 | **Level 2 Local semantic search** | Vector recall (`local_onnx` → `ollama` → `api`, degrading step by step) | An embedding source is available; otherwise it degrades to pure FTS5 |
-| | `local_onnx` uses the in-package **bge-small-zh-v1.5 INT8** (about 23.3MB; standard capability, works out of the box, no network) | `onnxruntime` + `tokenizers` + `resources/embedding/` |
+| | `local_onnx` uses the in-package **multilingual-e5-small-int8** (about 113 MiB; standard capability, works out of the box, no network) | `onnxruntime` + `tokenizers` + `resources/embedding/` |
 | **Level 3 Generative chat** | Natural-language summarised answers | **A local Ollama model you choose**, or a configured cloud API |
 
 **There is no default chat model.** The application will not pick one for you or
