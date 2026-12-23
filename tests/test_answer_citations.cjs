@@ -1,0 +1,18 @@
+const {JSDOM} = require("jsdom");
+const assert = require("node:assert/strict");
+const load = name => require("node:fs").readFileSync(require("node:path").join(__dirname,"../app/web",name),"utf8");
+const dom = new JSDOM(load("index.html"), {url:"http://localhost/",runScripts:"outside-only",pretendToBeVisual:true});
+const w=dom.window;
+w.localStorage.setItem("kavira.lang","zh");
+w.fetch = async () => ({json:async()=>({code:200,data:{}})});
+w.Element.prototype.scrollIntoView = () => {};
+try {
+  w.eval(load("app.js") + "\n;window.renderForTest=mdToHtml;");
+  const box=w.document.createElement("div");
+  box.innerHTML=w.renderForTest("正文[1] 另一处[^1] 未知[7] [0]",[{id:1,path:"notes/a.md",parent_id:"p"}]);
+  assert.deepEqual(Array.from(box.querySelectorAll(".cite"), x=>x.dataset.path),["notes/a.md","notes/a.md"]);
+  assert.ok(box.textContent.includes("[7]"));
+  box.innerHTML=w.renderForTest("用户提问中有[1]");
+  assert.equal(box.querySelectorAll(".cite").length,0);
+  console.log("PASS valid, missing and user-entered source numbers");
+} finally {dom.window.close();}

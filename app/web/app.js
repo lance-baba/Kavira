@@ -723,7 +723,7 @@ function mdToHtml(src, refs) {
   refsArr.forEach(r => { byId[String(r.id)] = r; });
   text = text.replace(/\[\^?(\d+)\]/g, (m, n) => {
     const ref = byId[String(n)];
-    if (!ref) return '<span class="cite" data-ref="' + n + '" data-tip="' + attrEsc(t("引用 {0}", n)) + '">' + n + "</span>";
+    if (!ref || !ref.path) return m;  // 不存在的编号保留为原文，不绑定空链接
     // P0-4：语义-only 引用在角标 tooltip 里额外给一句人话解释（原文未出现你的原话）。
     const isSem = (ref.match_mode === "semantic-only");
     let tip = ((ref.display_source || ref.title) + "\n" + ref.path + "\n\n" + (ref.snippet || "")).slice(0, 320);
@@ -997,6 +997,12 @@ async function send() {
     const [safe] = splitHold(S.full);
     const refs = bub._refs || [];
     bub.innerHTML = mdToHtml(S.full, refs) + (refs.length ? refsHtml(refs) : "");
+    if (bub._citationWarning) {
+      const warning = document.createElement("p");
+      warning.className = "alert warn";
+      warning.textContent = bub._citationWarning;
+      bub.appendChild(warning);
+    }
     if (!refs.length && bub._related) {
       const note = bub._related;  // 只绑定本轮线索，不进入引用编号或下轮聊天记录
       const button = document.createElement("button");
@@ -1068,7 +1074,8 @@ function handleFrame(f, bub) {
     // 专业字段留给设置页「运行状态」自己去查。
     bub.innerHTML = mdToHtml(safe, bub._refs) + '<span class="pending-dot"></span>';
   } else if (f.type === "notice") {
-    toast("⚠ " + f.message, 3600);
+    if (f.code === "citation_warning" && bub) bub._citationWarning = f.message;
+    else toast("⚠ " + f.message, 3600);
   } else if (f.type === "delta") {
     S.full += f.content || "";
     renderStream(bub);   // 未闭合角标滞留，不提前绘制半截标记

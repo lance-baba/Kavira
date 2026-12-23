@@ -417,6 +417,13 @@ EN: dict[str, str] = {
     "查询词均为虚词或语气词，请补充实词（人名 / 术语 / 关键词）后再试":
         "The query consists only of function words; add content words "
         "(names / terms / keywords) and try again",
+    "资料已变动，请重试。": "The source has changed. Please try again.",
+    "资料不足，仅找到已失效的记录，无法确认当前安排。":
+        "Only superseded records were found. The current arrangement cannot be confirmed.",
+    "资料不足，检索到的片段没有明确给出所问的值。下方资料仅供核对。":
+        "The passages do not establish the requested value. Open the sources below to check.",
+    "回答缺少引用或包含无效编号，请打开相关资料核对原文。":
+        "Citations are missing or contain invalid numbers. Open the sources to check the answer.",
     "资料不足，本地搜索没有找到相关内容。请换用具体的关键词，或在索引完成后重试。":
         "No supporting passages were found. Try a more specific search or wait for indexing to finish.",
     "检索失败，请检查资料库和索引状态后重试。":

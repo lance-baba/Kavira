@@ -1519,6 +1519,30 @@ def identifiers(text: str) -> set[str]:
     return {m.group().lower() for m in _CODE.finditer(text or "")}
 
 
+_SUPERSEDED = re.compile(
+    r"(?:已经|已)(?:废止|失效|作废|撤销|取消|停用|被[^。！？\n]{0,36}?(?:替代|取代|废止))"
+)
+
+
+def revision_intent(query: str) -> str:
+    """区分只问现状、只问历史及需要保留前后对照的问题。"""
+    current = bool(re.search(r"现在|当前|最新|现行|目前|如今", query))
+    original = bool(re.search(r"最早|最初|原本|原定|原来|以前|当初|旧版|初稿", query))
+    if (current and original) or re.search(r"前后|新旧|历次", query):
+        return "compare"
+    if current == original or re.search(r"对比|比较|变化|变更|区别|不同", query):
+        return ""
+    return "current" if current else "original"
+
+
+def superseded(text: str) -> bool:
+    # 长篇常在同一节同时记述新旧规定。只处理有明确失效文字的短记录。
+    if len(text) > 500 or not _SUPERSEDED.search(text):
+        return False
+    # 单篇同时含新旧规则时，不能将新条款一起丢掉。
+    return not re.search(r"现行|现改为|现调整为|新(?:版|规定|方案|安排|通知).{0,12}(?:生效|为|执行)", text)
+
+
 def _code_scope(query: str) -> tuple[str, bool] | None:
     """识别“名称 [项目] 编号”。普通查询动词、通用编号和多对象比较不限定项目。"""
     code = _CODE.search(query)
@@ -1912,6 +1936,28 @@ def hybrid_search(
                 elif not explicit and not re.search(r"[\u3400-\u9fff]{2}项目", text):
                     unmarked.append(row)
             ranked = matched + unmarked
+
+    # 按时态调整同主题资料顺序，比较题保留两个时期。
+    intent = revision_intent(query)
+    if intent == "compare" and not result.coverage:
+        # “到期前”和“改期前后”可能仅有“期前”重合。优先新旧记录共同命中的较长主题。
+        old_terms = {term for term in search_terms if len(term) >= 3
+                     and any(term in row[2]["content"] and superseded(row[2]["content"]) for row in ranked)}
+        shared = {term for term in old_terms
+                  if any(term in row[2]["content"] and not superseded(row[2]["content"]) for row in ranked)}
+        if shared:
+            ranked.sort(key=lambda row: not any(t in row[2]["content"] for t in shared))
+    elif intent and not result.coverage and len(ranked) > 1:
+        terms = [term for term in search_terms if len(term) >= 2]
+        first = ranked[0][2]["content"]
+        anchors = [term for term in terms if term in first]
+        slots = [i for i, row in enumerate(ranked)
+                 if any(term in row[2]["content"] for term in anchors)]
+        ordered = sorted((ranked[i] for i in slots),
+                         key=lambda row: superseded(row[2]["content"]),
+                         reverse=intent == "original")
+        for i, row in zip(slots, ordered):
+            ranked[i] = row
 
     if ana.question_type != "coverage":
         ranked = ranked[:max(top_k_parents, 1)]

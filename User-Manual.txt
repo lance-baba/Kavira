@@ -170,6 +170,10 @@ With the local E5 model, Notes or Ask may show one short note marked
 "Possibly related". Open it to check the text. It is excluded from
 citations and answer generation. Try keywords from the source or add
 the project name if several projects use the same identifier.
+When a record changes, specify whether you want the original or current
+arrangement, or both. If evidence is insufficient, check the source text.
+Citation numbers are specific to one reply. If a citation warning appears,
+read the original before relying on the answer.
 
 Once a note is open you can switch between three views:
 
